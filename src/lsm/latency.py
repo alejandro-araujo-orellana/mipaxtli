@@ -12,6 +12,7 @@ Código puro: sin cámara, sin disco, sin `time`. El reloj y la I/O son del CLI
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from lsm.segmentation import (
 from lsm.telemetry import SubStage, percentil
 from lsm.tracking_diagnostics import last_moving_frame
 from lsm.types import WindowOrigin
+from lsm.vocabulary import DYNAMIC_LABELS
 
 #: Las etapas del bucle de la sesión de latencia, en orden. Cubren el bucle
 #: entero: su suma es el tiempo entre dos `inicio_ms` consecutivos.
@@ -600,3 +602,330 @@ def _muestra(
             and rep.inicio <= ll.visto_en <= j
         ),
     )
+
+
+# --------------------------------------------------------------------------- #
+# Resumen y reporte (spec §3.5)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True, slots=True)
+class Cuantiles:
+    """Una serie resumida en los percentiles de `latency.percentiles`."""
+
+    n: int
+    valores: tuple[float, ...]
+
+
+def cuantiles(valores: AbcSequence[float], qs: AbcSequence[float]) -> Cuantiles:
+    """Una serie vacía da `n = 0` y un NaN por percentil: la tabla conserva
+    sus columnas y la celda dice «—»."""
+    if not valores:
+        return Cuantiles(0, tuple(math.nan for _ in qs))
+    return Cuantiles(len(valores), tuple(percentil(valores, q) for q in qs))
+
+
+_DINAMICAS: Final = frozenset(label.value for label in DYNAMIC_LABELS)
+_CLASES: Final = (("estáticas", False), ("dinámicas", True))
+
+
+def _q(c: Cuantiles, decimales: int = 1) -> list[str]:
+    """Una celda por percentil, «—» donde no hay dato."""
+    return ["—" if math.isnan(v) else f"{v:.{decimales}f}" for v in c.valores]
+
+
+def avisos(
+    desglose: Desglose, edad: EdadCuadros, config: Config, fps: float
+) -> list[str]:
+    """Lo que hay que mirar antes de citar los números."""
+    salida: list[str] = []
+    dinamicas = [m.b_ms for m in desglose.muestras if m.dinamica]
+    if dinamicas:
+        mediana = percentil(dinamicas, 0.5)
+        esperado = espera_dinamica_esperada_ms(config, fps)
+        if abs(mediana - esperado) > config.latency.dynamic_wait_tolerance_ms:
+            salida.append(
+                f"AVISO: la mediana de B de dinámicas es {mediana:.0f} ms y lo "
+                f"esperado es {esperado:.0f} ms (tolerancia "
+                f"{config.latency.dynamic_wait_tolerance_ms:.0f} ms). Revisar antes "
+                "de citar: el fin de seña o el cierre no miden lo que se cree."
+            )
+    if not edad.medible:
+        salida.append(
+            "AVISO: el driver no dio marcas de tiempo; la edad del cuadro (A) no "
+            "es medible y vale 0 en el total."
+        )
+    for nombre, es_dinamica in _CLASES:
+        if not any(m.dinamica == es_dinamica for m in desglose.muestras):
+            salida.append(f"AVISO: ninguna muestra de {nombre}.")
+    return salida
+
+
+def render_reporte(
+    metadata: Mapping[str, object],
+    desglose: Desglose,
+    cuadros: AbcSequence[CuadroMedido],
+    llamadas: AbcSequence[LlamadaClasificacion],
+    edad: EdadCuadros,
+    escalado: Escalado | str | None,
+    config: Config,
+    fps: float,
+) -> str:
+    """El reporte completo en Markdown (spec §3.5 y §4)."""
+    qs = config.latency.percentiles
+    cab_q = [f"p{round(q * 100)}" for q in qs]
+    lineas = ["# Desglose de la latencia percibida", ""]
+    lineas += [f"- **{k}**: {v}" for k, v in metadata.items()]
+    lineas.append("")
+    for aviso in avisos(desglose, edad, config, fps):
+        lineas += [f"> {aviso}", ""]
+
+    lineas += _seccion_total(desglose, qs, cab_q)
+    lineas += _seccion_espera(desglose, config, fps, qs, cab_q)
+    lineas += _seccion_etapas(cuadros, qs, cab_q)
+    lineas += _seccion_clasificacion(desglose, llamadas, qs, cab_q)
+    lineas += _seccion_edad(edad, qs, cab_q)
+
+    lineas += ["## 6. Escalado del DTW", ""]
+    if escalado is None or isinstance(escalado, str):
+        lineas.append(escalado or "omitido")
+    else:
+        lineas += render_escalado(escalado, cab_q)
+    lineas += [
+        "",
+        "## 7. Lo que no se mide",
+        "",
+        "- La latencia del sensor y del USB antes de que `read()` devuelva el "
+        "cuadro: la edad (A) es el exceso sobre el cuadro más fresco, no la "
+        "absoluta.",
+        "- El refresco de pantalla y el compositor después de `imshow`.",
+        "",
+    ]
+    return "\n".join(lineas)
+
+
+def _seccion_total(
+    desglose: Desglose, qs: AbcSequence[float], cab_q: AbcSequence[str]
+) -> list[str]:
+    filas: list[list[str]] = []
+    for nombre, din in _CLASES:
+        ms = [m for m in desglose.muestras if m.dinamica == din]
+        fila = [nombre, str(len(ms))]
+        for valores in (
+            [m.total_ms for m in ms],
+            [m.a_ms for m in ms],
+            [m.b_ms for m in ms],
+            [m.c_ms for m in ms],
+            [m.d_ms for m in ms],
+        ):
+            fila += _q(cuantiles(valores, qs))
+        filas.append(fila)
+    cabeceras = [
+        "clase",
+        "n",
+        *[f"total {c}" for c in cab_q],
+        *[f"{p} {c}" for p in "ABCD" for c in cab_q],
+    ]
+    return [
+        "## 1. Total: fin de seña → letra en pantalla (ms)",
+        "",
+        "A = edad del cuadro de fin; B = espera por diseño; C = cómputo del cuadro "
+        "que emite (incluye su preview, que se dibuja antes de segmentar); D = el "
+        "cuadro siguiente hasta `imshow`. A + B + C + D = total.",
+        "",
+        _tabla(cabeceras, filas),
+        "",
+        f"Sin letra: {len(desglose.sin_letra)} · letra equivocada: "
+        f"{len(desglose.erroneas)} · sin fin ubicable o sesión cortada: "
+        f"{len(desglose.sin_fin)}.",
+        "",
+    ]
+
+
+def _seccion_espera(
+    desglose: Desglose,
+    config: Config,
+    fps: float,
+    qs: AbcSequence[float],
+    cab_q: AbcSequence[str],
+) -> list[str]:
+    nominal = _nominales(config, fps)
+    filas: list[list[str]] = []
+    for nombre, din in _CLASES:
+        ms = [m for m in desglose.muestras if m.dinamica == din]
+        for causa in Causa:
+            valores = [m.b_por_causa[causa.value] for m in ms if causa.value in m.b_por_causa]
+            if not valores:
+                continue
+            en_cuadros = [
+                float(m.b_cuadros_por_causa[causa.value])
+                for m in ms
+                if causa.value in m.b_cuadros_por_causa
+            ]
+            filas.append(
+                [
+                    nombre,
+                    causa.value,
+                    str(len(valores)),
+                    *_q(cuantiles(valores, qs)),
+                    *_q(cuantiles(en_cuadros, qs), 0),
+                    nominal.get(causa, "—"),
+                ]
+            )
+        limitados = sum(m.b_limitados_por_computo for m in ms)
+        total = sum(m.b_cuadros for m in ms)
+        filas.append(
+            [
+                nombre,
+                "limitados por cómputo",
+                str(total),
+                f"{100 * limitados / total:.0f} %" if total else "—",
+                *[""] * (2 * len(qs) - 1),
+                "lectura < fast_read_fraction × intervalo",
+            ]
+        )
+    cabeceras = [
+        "clase",
+        "causa",
+        "n",
+        *[f"ms {c}" for c in cab_q],
+        *[f"cuadros {c}" for c in cab_q],
+        "nominal",
+    ]
+    return [
+        "## 2. Espera por diseño (B), por causa",
+        "",
+        "Valor esperado de B en dinámicas: "
+        f"{espera_dinamica_esperada_ms(config, fps):.0f} ms "
+        "(`motion_confirm_low_ms` + retraso de la ventana de cierre, a la tasa "
+        "medida).",
+        "",
+        _tabla(cabeceras, filas),
+        "",
+    ]
+
+
+def _seccion_etapas(
+    cuadros: AbcSequence[CuadroMedido], qs: AbcSequence[float], cab_q: AbcSequence[str]
+) -> list[str]:
+    por_clase = _etapas_por_clase(cuadros)
+    filas: list[list[str]] = []
+    for etapa in (*ETAPAS_DEL_BUCLE, *SUBETAPAS):
+        fila = [("  " if etapa in SUBETAPAS else "") + etapa]
+        for nombre, _ in _CLASES:
+            fila += _q(cuantiles(por_clase[nombre].get(etapa, []), qs), 2)
+        filas.append(fila)
+    return [
+        "## 3. Cómputo por etapa, por cuadro (ms)",
+        "",
+        "Las subetapas (sangradas) están dentro de `segmentacion`; `maquina` es el "
+        "residuo e incluye el consumo de eventos de la demo.",
+        "",
+        _tabla(["etapa", *[f"{n} {c}" for n, _ in _CLASES for c in cab_q]], filas),
+        "",
+    ]
+
+
+def _seccion_clasificacion(
+    desglose: Desglose,
+    llamadas: AbcSequence[LlamadaClasificacion],
+    qs: AbcSequence[float],
+    cab_q: AbcSequence[str],
+) -> list[str]:
+    knn = [ll.ms for ll in llamadas if ll.origen == WindowOrigin.STABLE.value]
+    dtw = [ll for ll in llamadas if ll.origen == WindowOrigin.DYNAMIC.value]
+    por_letra = [float(m.llamadas_knn) for m in desglose.muestras if not m.dinamica]
+    plantillas = [float(ll.plantillas) for ll in dtw]
+    filas = [
+        ["kNN: ms por llamada", str(len(knn)), *_q(cuantiles(knn, qs), 2)],
+        ["kNN: llamadas por letra", str(len(por_letra)), *_q(cuantiles(por_letra, qs), 0)],
+        ["DTW: ms por trazo", str(len(dtw)), *_q(cuantiles([ll.ms for ll in dtw], qs), 2)],
+        ["DTW: plantillas comparadas", str(len(dtw)), *_q(cuantiles(plantillas, qs), 0)],
+    ]
+    return [
+        "## 4. Clasificación",
+        "",
+        _tabla(["medida", "n", *cab_q], filas),
+        "",
+    ]
+
+
+def _seccion_edad(
+    edad: EdadCuadros, qs: AbcSequence[float], cab_q: AbcSequence[str]
+) -> list[str]:
+    lineas = ["## 5. Edad del cuadro y búfer", ""]
+    if edad.medible and edad.intervalo_driver_ms is not None:
+        bufer = [float(b) for b in edad.bufer]
+        filas = [
+            [
+                "edad (exceso sobre el más fresco, ms)",
+                str(len(edad.edades_ms)),
+                *_q(cuantiles(edad.edades_ms, qs)),
+                f"{max(edad.edades_ms):.1f}",
+            ],
+            [
+                "búfer efectivo (cuadros)",
+                str(len(bufer)),
+                *_q(cuantiles(bufer, qs), 0),
+                str(max(edad.bufer)),
+            ],
+        ]
+        lineas += [
+            _tabla(["medida", "n", *cab_q, "máx"], filas),
+            "",
+            f"Intervalo del driver: {edad.intervalo_driver_ms:.1f} ms.",
+        ]
+    else:
+        lineas.append(
+            "Edad: no medible (el driver no dio marcas de tiempo que avancen)."
+        )
+    if edad.lecturas_en_cola is not None:
+        lineas.append(
+            "Lecturas que encontraron el cuadro ya en cola: "
+            f"{100 * edad.lecturas_en_cola:.0f} %."
+        )
+    lineas.append("")
+    return lineas
+
+
+def _tabla(cabeceras: AbcSequence[str], filas: AbcSequence[AbcSequence[str]]) -> str:
+    lineas = ["| " + " | ".join(cabeceras) + " |", "|" + "---|" * len(cabeceras)]
+    lineas += ["| " + " | ".join(fila) + " |" for fila in filas]
+    return "\n".join(lineas)
+
+
+def _nominales(config: Config, fps: float) -> dict[Causa, str]:
+    s = config.segmentation
+    u = FrameThresholds.from_config(config, fps)
+    return {
+        Causa.ESTABILIDAD: f"{s.stable_ms:.0f} ms ({u.stable_frames} c)",
+        Causa.COOLDOWN_RECHAZO: (
+            f"{s.reject_cooldown_ms:.0f} ms ({u.reject_cooldown_frames} c)"
+        ),
+        Causa.REPOSO_DE_CIERRE: f"{espera_dinamica_esperada_ms(config, fps):.0f} ms",
+        Causa.ACUMULACION: f"hasta {u.buffer_size - 1} c de ventana",
+    }
+
+
+def _etapas_por_clase(
+    cuadros: AbcSequence[CuadroMedido],
+) -> dict[str, dict[str, list[float]]]:
+    """Las duraciones de cada etapa en cuadros de peticiones estáticas o dinámicas."""
+    salida: dict[str, dict[str, list[float]]] = {n: {} for n, _ in _CLASES}
+    for c in cuadros:
+        if c.prompt is None:
+            continue
+        clase = "dinámicas" if c.prompt in _DINAMICAS else "estáticas"
+        for etapa, ms in c.etapas().items():
+            salida[clase].setdefault(etapa, []).append(ms)
+    return salida
+
+
+@dataclass(frozen=True, slots=True)
+class Escalado:
+    """Resultado del benchmark del DTW (Task 8 lo completa)."""
+
+
+def render_escalado(escalado: Escalado, cab_q: AbcSequence[str]) -> list[str]:
+    del escalado, cab_q
+    return []

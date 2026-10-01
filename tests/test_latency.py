@@ -16,10 +16,13 @@ from lsm.latency import (
     EventoMedido,
     LlamadaClasificacion,
     TipoEvento,
+    avisos,
+    cuantiles,
     desglosar,
     espera_dinamica_esperada_ms,
     evento_medido,
     medir_edad,
+    render_reporte,
     repeticiones,
 )
 from lsm.segmentation import (
@@ -448,3 +451,64 @@ def test_sin_letra_letra_equivocada_y_sesion_cortada() -> None:
     assert desglose.sin_letra == (("A", 1), ("A", 2))
     assert desglose.erroneas == (("A", 2, "S"),)
     assert desglose.sin_fin == (("A", 3),)
+
+
+# --------------------------------------------------------------------------- #
+# Resumen y reporte
+# --------------------------------------------------------------------------- #
+
+
+def test_cuantiles_de_una_serie_vacia_dicen_n_cero() -> None:
+    assert cuantiles([], (0.5, 0.9)).n == 0
+    assert cuantiles([1.0, 3.0], (0.5,)).valores == (2.0,)
+
+
+def test_el_reporte_trae_todas_las_secciones_y_n_cero_sin_dividir() -> None:
+    config = _config()
+    cuadros = [cuadro(i, paso=40.0, sub={"features": 0.5}) for i in range(20)]
+    desglose = desglosar(
+        cuadros, _emision_estatica(10, 10), [], SIN_EDAD, config, FPS
+    )
+
+    texto = render_reporte(
+        {"commit": "abc123", "fecha": "2026-09-30"},
+        desglose,
+        cuadros,
+        [],
+        SIN_EDAD,
+        "omitido: --sin-escalado",
+        config,
+        FPS,
+    )
+
+    for titulo in (
+        "## 1. Total",
+        "## 2. Espera por diseño",
+        "## 3. Cómputo por etapa",
+        "## 4. Clasificación",
+        "## 5. Edad del cuadro",
+        "## 6. Escalado del DTW",
+        "## 7. Lo que no se mide",
+    ):
+        assert titulo in texto
+    assert "abc123" in texto
+    assert "| estáticas | 1 |" in texto
+    assert "| dinámicas | 0 | — |" in texto
+    assert "omitido: --sin-escalado" in texto
+    assert "no medible" in texto
+
+
+def test_avisa_si_b_de_dinamicas_se_aparta_del_valor_esperado() -> None:
+    config = _config(ventana=1, cierre=3)
+    cuadros, eventos = _dinamica_guionizada(config, 10.0)
+    desglose = desglosar(cuadros, eventos, [], SIN_EDAD, config, FPS)
+
+    def sobre_b(c: Config) -> list[str]:
+        return [a for a in avisos(desglose, SIN_EDAD, c, FPS) if "B de dinámicas" in a]
+
+    assert sobre_b(config) == []
+    # Con otro cierre el esperado cambia 2 cuadros y la tolerancia es 1 ms.
+    crudo = config.model_dump(mode="json")
+    crudo["latency"]["dynamic_wait_tolerance_ms"] = 1.0
+    crudo["segmentation"]["closing_window_ms"] = _ms(5)
+    assert sobre_b(Config.model_validate(crudo))
