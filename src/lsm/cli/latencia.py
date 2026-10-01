@@ -18,8 +18,10 @@ import json
 import platform
 import time
 from collections.abc import Callable, Iterator
+from collections.abc import Sequence as AbcSequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from lsm.classifiers.dynamic_dtw import DynamicDtwClassifier, dynamic_rows
 from lsm.classifiers.registry import ClassifierRegistry
@@ -317,36 +319,47 @@ def sesion_en_vivo(
     llamadas = clasificador.llamadas()
     edad = medir_edad(cuadros, config.latency.fast_read_fraction)
     desglose = desglosar(cuadros, eventos, llamadas, edad, config, fps)
-    escalado = _escalado(config, pedido)
     marca = now().strftime("%Y-%m-%d-%H%M%S")
     metadata = _metadatos(config, registro, guiada, fps, backend, bufer, reloj)
-    texto = render_reporte(
-        metadata, desglose, cuadros, llamadas, edad, escalado, config, fps
-    )
 
-    salida = pedido.salida or DEFAULT_DIAGNOSTIC_DIR / f"latencia-{marca}.md"
-    salida.parent.mkdir(parents=True, exist_ok=True)
-    salida.write_text(texto, encoding="utf-8")
+    # La sesión en vivo no se puede repetir igual: se escribe ANTES del
+    # benchmark, que lee el dataset entero y puede fallar o interrumpirse.
     carpeta = pedido.crudos / f"latencia-{marca}"
     carpeta.mkdir(parents=True, exist_ok=True)
-    tablas: tuple[
-        tuple[
-            str, list[CuadroMedido] | list[EventoMedido] | list[LlamadaClasificacion]
-        ],
-        ...,
-    ] = (
+    # `Any`: cuatro tipos de dataclass distintos que solo comparten `asdict`.
+    tablas: tuple[tuple[str, AbcSequence[Any]], ...] = (
         ("cuadros", cuadros),
         ("eventos", eventos),
         ("llamadas", llamadas),
+        ("muestras", desglose.muestras),
     )
     for nombre, filas in tablas:
         (carpeta / f"{nombre}.jsonl").write_text(
             "".join(json.dumps(asdict(f), ensure_ascii=False) + "\n" for f in filas),
             encoding="utf-8",
         )
+    salida = pedido.salida or DEFAULT_DIAGNOSTIC_DIR / f"latencia-{marca}.md"
+    salida.parent.mkdir(parents=True, exist_ok=True)
+
+    def escribir(escalado: Escalado | str) -> None:
+        salida.write_text(
+            render_reporte(
+                metadata, desglose, cuadros, llamadas, edad, escalado, config, fps
+            ),
+            encoding="utf-8",
+        )
+
+    escribir("pendiente: el benchmark del DTW todavía no corrió")
+    print(f"sesión escrita en {salida}; datos crudos en {carpeta}")
+    try:
+        escalado = _escalado(config, pedido)
+    except (Exception, KeyboardInterrupt) as error:
+        escalado = f"omitido: el benchmark no terminó ({error!r})"
+    escribir(escalado)
+
     for aviso in avisos(desglose, edad, config, fps):
         print(aviso)
-    print(f"reporte escrito en {salida}; datos crudos en {carpeta}")
+    print(f"reporte escrito en {salida}")
     return 0
 
 

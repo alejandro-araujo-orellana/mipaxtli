@@ -127,9 +127,8 @@ class _KnnFalso:
         return Prediction(label="A", confidence=0.95)
 
 
-def test_una_sesion_en_vivo_escribe_reporte_y_crudos(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _sesion_falsa(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> int:
+    """Una sesión en vivo de una A con cámara, detector y OpenCV falsos."""
     import lsm.cli.demo as demo
     import lsm.cli.latencia as latencia
     import lsm.io.camera as camera_io
@@ -161,7 +160,6 @@ def test_una_sesion_en_vivo_escribe_reporte_y_crudos(
     detector = _DetectorFalso(slots)
     monkeypatch.setattr(latencia, "build_detector", lambda _c, **_k: detector)
 
-    salida = tmp_path / "latencia.md"
     pedido = sesion_pedida(
         _args(
             "latencia",
@@ -169,25 +167,31 @@ def test_una_sesion_en_vivo_escribe_reporte_y_crudos(
             "A",
             "--repeticiones",
             "1",
-            "--sin-escalado",
             "--salida",
-            str(salida),
+            str(tmp_path / "latencia.md"),
             "--crudos",
             str(tmp_path / "crudos"),
+            *extra,
         ),
         CONFIG,
     )
     assert isinstance(pedido, PedidoLatencia)
 
-    codigo = latencia.sesion_en_vivo(
+    return latencia.sesion_en_vivo(
         CONFIG,
         ClassifierRegistry(static=_KnnFalso()),  # type: ignore[arg-type]
         pedido,
         mano=Handedness.RIGHT,
     )
 
+
+def test_una_sesion_en_vivo_escribe_reporte_y_crudos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codigo = _sesion_falsa(tmp_path, monkeypatch, "--sin-escalado")
+
     assert codigo == 0
-    texto = salida.read_text(encoding="utf-8")
+    texto = (tmp_path / "latencia.md").read_text(encoding="utf-8")
     assert "## 1. Total" in texto
     assert "| estáticas | 1 |" in texto
     assert "omitido: --sin-escalado" in texto
@@ -199,3 +203,31 @@ def test_una_sesion_en_vivo_escribe_reporte_y_crudos(
     assert cuadros[0]["driver_ms"] is not None
     assert (carpeta / "eventos.jsonl").exists()
     assert (carpeta / "llamadas.jsonl").exists()
+    # Las muestras, para recalcular el reporte sin repetir la sesión.
+    (muestra,) = (carpeta / "muestras.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(muestra)["prompt"] == "A"
+
+
+@pytest.mark.parametrize(
+    "falla", [RuntimeError("muestra corrupta"), KeyboardInterrupt()]
+)
+def test_si_el_benchmark_falla_la_sesion_ya_esta_escrita(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, falla: BaseException
+) -> None:
+    """La revisión final: el benchmark corría antes de escribir nada, y una
+    muestra corrupta o un Ctrl+C perdían la sesión en vivo entera."""
+    import lsm.cli.latencia as latencia
+
+    def revienta(*_a: object) -> object:
+        raise falla
+
+    monkeypatch.setattr(latencia, "_escalado", revienta)
+
+    codigo = _sesion_falsa(tmp_path, monkeypatch)
+
+    assert codigo == 0
+    texto = (tmp_path / "latencia.md").read_text(encoding="utf-8")
+    assert "| estáticas | 1 |" in texto
+    assert "el benchmark no terminó" in texto
+    (carpeta,) = (tmp_path / "crudos").iterdir()
+    assert (carpeta / "cuadros.jsonl").exists()

@@ -754,6 +754,42 @@ def _seccion_total(
         f"{len(desglose.erroneas)} · sin fin ubicable o sesión cortada: "
         f"{len(desglose.sin_fin)}.",
         "",
+        *_tabla_c_y_d(desglose, qs, cab_q),
+    ]
+
+
+def _tabla_c_y_d(
+    desglose: Desglose, qs: AbcSequence[float], cab_q: AbcSequence[str]
+) -> list[str]:
+    """C y D de cada emisión, por etapa (spec §3.5).
+
+    La §3 promedia todos los cuadros, y ahí el costo del que emite —sobre
+    todo la clasificación— se diluye entre los que no clasifican nada. Las
+    subetapas van sangradas bajo `segmentacion`: ya están dentro de ella y no
+    se suman aparte.
+    """
+    filas: list[list[str]] = []
+    partes = (
+        ("C", "c_por_etapa", (*ETAPAS_DEL_BUCLE[1:], *SUBETAPAS)),
+        ("D", "d_por_etapa", ETAPAS_DEL_BUCLE[:5]),
+    )
+    for letra, atributo, etapas in partes:
+        for etapa in etapas:
+            sangria = "  " if etapa in SUBETAPAS else ""
+            fila = [f"{letra} · {sangria}{etapa}"]
+            for _, din in _CLASES:
+                valores = [
+                    getattr(m, atributo)[etapa]
+                    for m in desglose.muestras
+                    if m.dinamica == din and etapa in getattr(m, atributo)
+                ]
+                fila += _q(cuantiles(valores, qs), 2)
+            filas.append(fila)
+    return [
+        "### C y D por etapa, en el cuadro que emite (ms)",
+        "",
+        _tabla(["etapa", *[f"{n} {c}" for n, _ in _CLASES for c in cab_q]], filas),
+        "",
     ]
 
 

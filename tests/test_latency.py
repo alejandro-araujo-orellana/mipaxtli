@@ -522,6 +522,23 @@ def test_el_reporte_trae_todas_las_secciones_y_n_cero_sin_dividir() -> None:
     assert "no medible" in texto
 
 
+def test_el_reporte_desglosa_c_y_d_del_cuadro_que_emite() -> None:
+    """La revisión final: la §3 del reporte promedia todos los cuadros y ahí la
+    clasificación del cuadro que emite se diluye; C y D van por emisión."""
+    config = _config()
+    cuadros = [
+        cuadro(i, paso=40.0, sub={"clasificacion": 7.25} if i == 10 else {})
+        for i in range(20)
+    ]
+    desglose = desglosar(cuadros, _emision_estatica(10, 10), [], SIN_EDAD, config, FPS)
+
+    texto = render_reporte({}, desglose, cuadros, [], SIN_EDAD, None, config, FPS)
+
+    assert "### C y D por etapa, en el cuadro que emite" in texto
+    assert "| C ·   clasificacion | 7.25 | 7.25 | — | — |" in texto
+    assert "| D · camara | 1.00 | 1.00 | — | — |" in texto
+
+
 def test_avisa_si_b_de_dinamicas_se_aparta_del_valor_esperado() -> None:
     config = _config(ventana=1, cierre=3)
     cuadros, eventos = _dinamica_guionizada(config, 10.0)
