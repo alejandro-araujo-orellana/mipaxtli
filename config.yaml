@@ -666,3 +666,23 @@ diagnostics:
   # Lo que se descarta al principio de cada postura de reposo, en ms: la mano
   # todavía se está acomodando tras pulsar ESPACIO.
   rest_settle_ms: 1000.0
+
+# Desglose de la latencia percibida (`lsm-demo latencia`, ADR 0036).
+#
+# No cambia nada de la tubería: solo cómo se mide y se reporta la sesión.
+latency:
+  # Las dinámicas con plantilla (sin LL ni RR) y el mismo número de estáticas.
+  letters: [A, B, C, E, I, O, J, K, ENIE, Q, X, Z]
+  repetitions: 5
+  # El encargo pide p50 y p90.
+  percentiles: [0.5, 0.9]
+  # Lectura de cámara más corta que esta fracción del intervalo del bucle: el
+  # cuadro ya estaba en cola (respaldo si el driver no da marca de tiempo).
+  fast_read_fraction: 0.25
+  # Desviación tolerada de la mediana de B en dinámicas frente a su valor
+  # esperado antes de avisar. Dos cuadros a 25 fps.
+  dynamic_wait_tolerance_ms: 80.0
+  # Benchmark del escalado del DTW.
+  scaling_repeats: 3
+  scaling_sizes: [1, 10, 25, 50, 100, 200]
+  scaling_queries: 20

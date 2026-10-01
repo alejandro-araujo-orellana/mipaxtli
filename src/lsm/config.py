@@ -674,6 +674,58 @@ class DiagnosticsConfig(_Section):
         return self
 
 
+class LatencyConfig(_Section):
+    """Desglose de la latencia percibida (`lsm-demo latencia`, ADR 0036).
+
+    No decide nada en la tubería: solo cómo se mide y se reporta la sesión.
+    """
+
+    #: Letras de la sesión guiada por defecto: las dinámicas con plantilla (sin
+    #: LL ni RR, cuya dirección está pendiente) y el mismo número de estáticas.
+    letters: tuple[str, ...] = Field(
+        default=("A", "B", "C", "E", "I", "O", "J", "K", "ENIE", "Q", "X", "Z"),
+        min_length=1,
+    )
+
+    #: Repeticiones por letra en la sesión guiada.
+    repetitions: int = Field(default=5, ge=1, le=100)
+
+    #: Percentiles que se reportan, en `(0, 1)`. El encargo pide p50 y p90.
+    percentiles: tuple[float, ...] = Field(default=(0.5, 0.9), min_length=1)
+
+    #: Una lectura de cámara que vuelve en menos de esta fracción del intervalo
+    #: mediano del bucle encontró el cuadro ya en cola: el bucle lo esperaba a
+    #: él y no al revés. Es el respaldo cuando el driver no da marca de tiempo.
+    fast_read_fraction: float = Field(default=0.25, gt=0.0, lt=1.0)
+
+    #: Cuánto puede apartarse la mediana de B en dinámicas de su valor esperado
+    #: (`motion_confirm_low_ms` más el retraso de la ventana de cierre) antes de
+    #: que el reporte lo avise. Dos cuadros a 25 fps.
+    dynamic_wait_tolerance_ms: float = Field(default=80.0, gt=0.0, le=5000.0)
+
+    #: Benchmark del DTW (§5 del spec): repeticiones por medida, número de
+    #: plantillas que se prueban además de las actuales y de todas, y cuántas
+    #: consultas se toman del dataset.
+    scaling_repeats: int = Field(default=3, ge=1, le=100)
+    scaling_sizes: tuple[int, ...] = Field(
+        default=(1, 10, 25, 50, 100, 200), min_length=1
+    )
+    scaling_queries: int = Field(default=20, ge=1, le=1000)
+
+    @model_validator(mode="after")
+    def _coherencia(self) -> LatencyConfig:
+        if len(set(self.letters)) != len(self.letters):
+            msg = f"letters ({self.letters}) tiene repetidas"
+            raise ValueError(msg)
+        if any(not 0.0 < q < 1.0 for q in self.percentiles):
+            msg = f"percentiles ({self.percentiles}) fuera de (0, 1)"
+            raise ValueError(msg)
+        if any(n < 1 for n in self.scaling_sizes):
+            msg = f"scaling_sizes ({self.scaling_sizes}) tiene que ser ≥ 1"
+            raise ValueError(msg)
+        return self
+
+
 class CaptureConfig(_Section):
     """Recolección de dataset (`src/lsm/cli/capture.py`, `ARQUITECTURA.md` §4.7)."""
 
@@ -881,6 +933,7 @@ class Config(_Section):
     telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     signs: SignsConfig = Field(default_factory=SignsConfig)
     diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig)
+    latency: LatencyConfig = Field(default_factory=LatencyConfig)
     corpus: CorpusConfig = Field(default_factory=CorpusConfig)
 
     @model_validator(mode="after")

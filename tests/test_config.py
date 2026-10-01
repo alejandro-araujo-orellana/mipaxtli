@@ -214,3 +214,33 @@ def test_config_yaml_trae_los_umbrales_del_camino_dinamico() -> None:
     assert config.segmentation.motion_threshold_per_s >= (
         config.segmentation.velocity_threshold_per_s
     )
+
+
+def test_la_seccion_de_latencia_trae_valores_de_fabrica() -> None:
+    latencia = Config().latency
+
+    assert latencia.percentiles == (0.5, 0.9)
+    assert "J" in latencia.letters and "A" in latencia.letters
+    assert 0.0 < latencia.fast_read_fraction < 1.0
+    assert latencia.repetitions >= 1
+
+
+@pytest.mark.parametrize(
+    "cambio",
+    [
+        {"percentiles": [0.5, 1.5]},
+        {"percentiles": []},
+        {"letters": ["A", "A"]},
+        {"fast_read_fraction": 0.0},
+        {"scaling_sizes": [0]},
+    ],
+)
+def test_la_seccion_de_latencia_rechaza_lo_absurdo(cambio: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Config.model_validate({"latency": cambio})
+
+
+def test_config_yaml_trae_la_seccion_de_latencia() -> None:
+    config = load_config(REPO_ROOT / "config.yaml")
+
+    assert config.latency.percentiles == (0.5, 0.9)
