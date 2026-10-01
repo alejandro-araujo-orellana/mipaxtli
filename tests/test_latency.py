@@ -476,9 +476,7 @@ def test_cuantiles_de_una_serie_vacia_dicen_n_cero() -> None:
 def test_el_reporte_trae_todas_las_secciones_y_n_cero_sin_dividir() -> None:
     config = _config()
     cuadros = [cuadro(i, paso=40.0, sub={"features": 0.5}) for i in range(20)]
-    desglose = desglosar(
-        cuadros, _emision_estatica(10, 10), [], SIN_EDAD, config, FPS
-    )
+    desglose = desglosar(cuadros, _emision_estatica(10, 10), [], SIN_EDAD, config, FPS)
 
     texto = render_reporte(
         {"commit": "abc123", "fecha": "2026-09-30"},
@@ -543,9 +541,7 @@ def test_el_ajuste_de_una_sola_x_no_tiene_pendiente() -> None:
     assert r2 is None
 
 
-def test_el_escalado_compara_contra_otras_personas_y_cubre_todos_los_tamanos() -> (
-    None
-):
+def test_el_escalado_compara_contra_otras_personas_y_cubre_todos_los_tamanos() -> None:
     muestras = synthetic_dynamic_samples(("J", "K", "Q"), signers=3, repetitions=3)
     config = Config.model_validate(
         {

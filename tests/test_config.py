@@ -220,7 +220,8 @@ def test_la_seccion_de_latencia_trae_valores_de_fabrica() -> None:
     latencia = Config().latency
 
     assert latencia.percentiles == (0.5, 0.9)
-    assert "J" in latencia.letters and "A" in latencia.letters
+    assert "J" in latencia.letters
+    assert "A" in latencia.letters
     assert 0.0 < latencia.fast_read_fraction < 1.0
     assert latencia.repetitions >= 1
 

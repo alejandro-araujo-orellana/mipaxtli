@@ -1449,17 +1449,12 @@ def _flujos_de_identidad() -> list[list[FrameSlot]]:
     ids=["estatica", "dinamica", "fabrica"],
 )
 def test_la_sonda_no_cambia_ningun_evento(config: Config) -> None:
+    tic = itertools.count(0.0, 0.001)
+    sonda = Sonda(reloj=lambda: next(tic))
     for flujo in _flujos_de_identidad():
         sin = list(run_segmentation(iter(flujo), config, PorOrigen(), fps=FPS))
-        tic = itertools.count(0.0, 0.001)
         con = list(
-            run_segmentation(
-                iter(flujo),
-                config,
-                PorOrigen(),
-                fps=FPS,
-                sonda=Sonda(reloj=lambda: next(tic)),
-            )
+            run_segmentation(iter(flujo), config, PorOrigen(), fps=FPS, sonda=sonda)
         )
 
         assert con == sin

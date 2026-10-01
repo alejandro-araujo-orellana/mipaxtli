@@ -606,8 +606,7 @@ def _muestra(
         llamadas_knn=sum(
             1
             for ll in llamadas
-            if ll.origen == WindowOrigin.STABLE.value
-            and rep.inicio <= ll.visto_en <= j
+            if ll.origen == WindowOrigin.STABLE.value and rep.inicio <= ll.visto_en <= j
         ),
     )
 
@@ -762,7 +761,9 @@ def _seccion_espera(
     for nombre, din in _CLASES:
         ms = [m for m in desglose.muestras if m.dinamica == din]
         for causa in Causa:
-            valores = [m.b_por_causa[causa.value] for m in ms if causa.value in m.b_por_causa]
+            valores = [
+                m.b_por_causa[causa.value] for m in ms if causa.value in m.b_por_causa
+            ]
             if not valores:
                 continue
             en_cuadros = [
@@ -846,9 +847,21 @@ def _seccion_clasificacion(
     plantillas = [float(ll.plantillas) for ll in dtw]
     filas = [
         ["kNN: ms por llamada", str(len(knn)), *_q(cuantiles(knn, qs), 2)],
-        ["kNN: llamadas por letra", str(len(por_letra)), *_q(cuantiles(por_letra, qs), 0)],
-        ["DTW: ms por trazo", str(len(dtw)), *_q(cuantiles([ll.ms for ll in dtw], qs), 2)],
-        ["DTW: plantillas comparadas", str(len(dtw)), *_q(cuantiles(plantillas, qs), 0)],
+        [
+            "kNN: llamadas por letra",
+            str(len(por_letra)),
+            *_q(cuantiles(por_letra, qs), 0),
+        ],
+        [
+            "DTW: ms por trazo",
+            str(len(dtw)),
+            *_q(cuantiles([ll.ms for ll in dtw], qs), 2),
+        ],
+        [
+            "DTW: plantillas comparadas",
+            str(len(dtw)),
+            *_q(cuantiles(plantillas, qs), 0),
+        ],
     ]
     return [
         "## 4. Clasificación",

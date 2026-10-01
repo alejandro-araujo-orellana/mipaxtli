@@ -91,7 +91,9 @@ class PedidoLatencia:
 def sesion_pedida(args: argparse.Namespace, config: Config) -> PedidoLatencia | str:
     """La sesión que pidieron los argumentos, o el error que hay que imprimir."""
     repeticiones = (
-        args.repeticiones if args.repeticiones is not None else config.latency.repetitions
+        args.repeticiones
+        if args.repeticiones is not None
+        else config.latency.repetitions
     )
     if repeticiones < 1:
         return f"--repeticiones tiene que ser positivo, no {repeticiones}"
@@ -327,7 +329,12 @@ def sesion_en_vivo(
     salida.write_text(texto, encoding="utf-8")
     carpeta = pedido.crudos / f"latencia-{marca}"
     carpeta.mkdir(parents=True, exist_ok=True)
-    tablas: tuple[tuple[str, list[CuadroMedido] | list[EventoMedido] | list[LlamadaClasificacion]], ...] = (
+    tablas: tuple[
+        tuple[
+            str, list[CuadroMedido] | list[EventoMedido] | list[LlamadaClasificacion]
+        ],
+        ...,
+    ] = (
         ("cuadros", cuadros),
         ("eventos", eventos),
         ("llamadas", llamadas),
