@@ -11,6 +11,7 @@ desaparece. Sin cámara y sin clasificador real.
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 
@@ -37,6 +38,7 @@ from lsm.segmentation import (
     run_segmentation,
 )
 from lsm.synthetic import canonical_hand, to_frame, translated
+from lsm.telemetry import Sonda, SubStage
 from lsm.types import (
     FrameSlot,
     Handedness,
@@ -1424,3 +1426,65 @@ def test_perder_la_mano_al_arrancar_el_trazo_ya_no_lo_mata() -> None:
         for e in sin_sosten
         if isinstance(e, WindowDynamic)
     )
+
+
+# --------------------------------------------------------------------------- #
+# La sonda de latencia (ADR 0036): medir no cambia nada
+# --------------------------------------------------------------------------- #
+
+
+def _flujos_de_identidad() -> list[list[FrameSlot]]:
+    stroke = trazo((10.0, 0.0, 6), (0.0, 10.0, 6))
+    return [
+        [*still_frames(10), *moving_frames(8), *still_frames(10)],
+        [*stroke, *quieta_tras(stroke, 10)],
+        [*_trazo_con_hueco(1), *still_frames(10)],
+        [*jittery_frames(12), *still_frames(4)],
+    ]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [CONFIG, DYNAMIC_CONFIG, Config()],
+    ids=["estatica", "dinamica", "fabrica"],
+)
+def test_la_sonda_no_cambia_ningun_evento(config: Config) -> None:
+    for flujo in _flujos_de_identidad():
+        sin = list(run_segmentation(iter(flujo), config, PorOrigen(), fps=FPS))
+        tic = itertools.count(0.0, 0.001)
+        con = list(
+            run_segmentation(
+                iter(flujo),
+                config,
+                PorOrigen(),
+                fps=FPS,
+                sonda=Sonda(reloj=lambda: next(tic)),
+            )
+        )
+
+        assert con == sin
+
+
+def _subetapas_vistas(flujo: list[FrameSlot], config: Config) -> set[SubStage]:
+    tic = itertools.count(0.0, 0.001)
+    sonda = Sonda(reloj=lambda: next(tic))
+    vistas: set[SubStage] = set()
+    for _ in run_segmentation(iter(flujo), config, PorOrigen(), fps=FPS, sonda=sonda):
+        vistas.update(sonda.cerrar())
+    vistas.update(sonda.cerrar())
+    return vistas
+
+
+def test_la_sonda_ve_plausibilidad_one_euro_y_features() -> None:
+    vistas = _subetapas_vistas(still_frames(12), Config())
+
+    assert {SubStage.PLAUSIBILIDAD, SubStage.ONE_EURO, SubStage.FEATURES} <= vistas
+
+
+def test_la_sonda_ve_el_relleno_de_un_hueco() -> None:
+    vistas = _subetapas_vistas(
+        [*_trazo_con_hueco(1), *still_frames(10)], DYNAMIC_CONFIG
+    )
+
+    assert SubStage.RELLENO in vistas
+    assert SubStage.FEATURES in vistas

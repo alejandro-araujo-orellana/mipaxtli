@@ -8,6 +8,7 @@ describir a la mano que hay delante.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import replace
 
 import pytest
@@ -26,6 +27,7 @@ from lsm.segmentation import (
     run_segmentation,
 )
 from lsm.synthetic import canonical_hand, to_frame, translated
+from lsm.telemetry import Sonda, SubStage
 from lsm.types import (
     FrameSlot,
     InvalidFrame,
@@ -185,3 +187,18 @@ def test_sin_marcas_el_tiempo_es_el_del_indice(fps: float) -> None:
     salida = list(filter_stream((_mano(), _mano(600.0)), PARAMS, fps))
 
     assert isinstance(salida[1], InvalidFrame)
+
+
+def test_filter_stream_mide_la_plausibilidad_si_hay_sonda() -> None:
+    tic = itertools.count(0.0, 0.001)
+    sonda = Sonda(reloj=lambda: next(tic))
+    cuadro = to_frame(
+        translated(canonical_hand(), 400.0, 300.0), width=1280, height=720
+    )
+    params = PlausibilityParams.from_config(Config())
+
+    sin = list(filter_stream([cuadro] * 3, params, 30.0))
+    con = list(filter_stream([cuadro] * 3, params, 30.0, sonda=sonda))
+
+    assert con == sin
+    assert set(sonda.cerrar()) == {SubStage.PLAUSIBILIDAD}

@@ -46,6 +46,7 @@ from lsm.landmark_stats import (
     median,
     palm_jump_per_s,
 )
+from lsm.telemetry import Sonda, SubStage
 from lsm.types import FrameSlot, InvalidFrame, InvalidReason, Points3, RawFrame
 
 
@@ -153,7 +154,11 @@ class PlausibilityFilter:
 
 
 def filter_stream(
-    stream: Iterable[FrameSlot], params: PlausibilityParams, fps: float
+    stream: Iterable[FrameSlot],
+    params: PlausibilityParams,
+    fps: float,
+    *,
+    sonda: Sonda | None = None,
 ) -> Iterator[FrameSlot]:
     """El flujo con los cuadros implausibles convertidos en `InvalidFrame`.
 
@@ -161,6 +166,9 @@ def filter_stream(
     (`lsm.timing.frame_times_ms`), igual que en el resto de la tubería. El
     cuadro inválido conserva la marca del original, y su `detail` dice qué
     comprobación falló.
+
+    Con `sonda`, cada comprobación se mide como `PLAUSIBILIDAD` (ADR 0036); sin
+    ella, el código que corre es el de siempre.
     """
     filtro = PlausibilityFilter(params)
     paso = 1000.0 / fps
@@ -169,7 +177,11 @@ def filter_stream(
             yield slot
             continue
         t = slot.timestamp_ms if slot.timestamp_ms is not None else indice * paso
-        motivo = filtro.check(slot, t)
+        if sonda is None:
+            motivo = filtro.check(slot, t)
+        else:
+            with sonda.medir(SubStage.PLAUSIBILIDAD):
+                motivo = filtro.check(slot, t)
         if motivo is None:
             yield slot
         else:

@@ -109,6 +109,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Final, TypeAlias
@@ -122,6 +123,7 @@ from lsm.features import (
 from lsm.gaps import GapPolicy, can_bridge, interpolate_frames
 from lsm.one_euro import OneEuroFilter, OneEuroParams
 from lsm.plausibility import PlausibilityParams, filter_stream, is_implausible
+from lsm.telemetry import Sonda, SubStage
 from lsm.types import (
     FrameSlot,
     InvalidReason,
@@ -560,12 +562,18 @@ class _Stroke:
         self.end = 0
 
 
+def _medir(sonda: Sonda | None, etapa: SubStage) -> AbstractContextManager[None]:
+    """Un punto de medida de la sonda (ADR 0036); sin sonda, no hace nada."""
+    return nullcontext() if sonda is None else sonda.medir(etapa)
+
+
 def run_segmentation(
     stream: Iterable[FrameSlot],
     config: Config,
     classify: Classify,
     *,
     fps: float | None = None,
+    sonda: Sonda | None = None,
 ) -> Iterator[SegmentationEvent]:
     """Recorre un flujo de frames y emite los eventos de la máquina de estados.
 
@@ -579,6 +587,11 @@ def run_segmentation(
     medida**; sin ella se usa la nominal, `capture.camera_fps`, que es lo
     correcto para reproducir una grabación o para un test determinista, donde no
     hay ninguna tasa real que medir.
+
+    `sonda` (ADR 0036) mide plausibilidad, One Euro, relleno y features para
+    el desglose de latencia. No decide nada: con y sin ella los eventos son
+    los mismos, cuadro a cuadro, y por eso no cambia
+    `SEGMENTATION_SPEC_VERSION`.
     """
     thresholds = FrameThresholds.from_config(config, fps or config.capture.camera_fps)
     # Dos fuentes con nombres distintos a propósito: `thresholds` son los que
@@ -629,7 +642,7 @@ def run_segmentation(
     # Antes que todo lo demás: un cuadro imposible llega a la máquina como un
     # hueco, con `IMPLAUSIBLE`, y se rellena o interrumpe como cualquier otro.
     stream = filter_stream(
-        stream, PlausibilityParams.from_config(config), thresholds.fps
+        stream, PlausibilityParams.from_config(config), thresholds.fps, sonda=sonda
     )
 
     # -- One Euro (§4) -----------------------------------------------------------
@@ -706,12 +719,13 @@ def run_segmentation(
             if retenidos:
                 if ultimo is not None and can_bridge(ultimo, usable):
                     cerrar(i, relleno=True)
-                    rellenos = interpolate_frames(
-                        ultimo,
-                        usable,
-                        len(retenidos),
-                        tuple(x.timestamp_ms for _, x in retenidos),
-                    )
+                    with _medir(sonda, SubStage.RELLENO):
+                        rellenos = interpolate_frames(
+                            ultimo,
+                            usable,
+                            len(retenidos),
+                            tuple(x.timestamp_ms for _, x in retenidos),
+                        )
                     for (k, x), relleno in zip(retenidos, rellenos, strict=True):
                         yield k, relleno, True, is_implausible(x)
                 else:
@@ -732,12 +746,13 @@ def run_segmentation(
         if frame is None:
             suavizado.reset()
         else:
-            frame = suavizado.step(
-                frame,
-                frame.timestamp_ms
-                if frame.timestamp_ms is not None
-                else index * paso_ms,
-            )
+            with _medir(sonda, SubStage.ONE_EURO):
+                frame = suavizado.step(
+                    frame,
+                    frame.timestamp_ms
+                    if frame.timestamp_ms is not None
+                    else index * paso_ms,
+                )
 
         if frame is None:
             # Un hueco interrumpe la secuencia: el buffer se vacía en vez de coser
@@ -792,7 +807,8 @@ def run_segmentation(
             continue
 
         window = Sequence(frames=tuple(buffer))
-        features = extract_sequence_features(window, config)
+        with _medir(sonda, SubStage.FEATURES):
+            features = extract_sequence_features(window, config)
 
         # Una ventana con la palma de canto (FEATURE_SPEC 3) no es un fallo
         # estructural: no se puede clasificar como estática, pero la mano está y
@@ -1029,7 +1045,8 @@ def run_segmentation(
         # La ventana que se clasifica es el TRAMO ESTABLE, no el buffer entero.
         # Ver `_stable_window` y `docs/feature-spec.md` §6.4.
         window = _stable_window(buffer, stable_run, thresholds)
-        window_features = extract_sequence_features(window, config)
+        with _medir(sonda, SubStage.FEATURES):
+            window_features = extract_sequence_features(window, config)
 
         if (
             isinstance(window_features, ExtractionRejected)
