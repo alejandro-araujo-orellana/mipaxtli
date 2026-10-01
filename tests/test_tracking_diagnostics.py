@@ -42,6 +42,7 @@ from lsm.tracking_diagnostics import (
     analyze,
     classify_contexts,
     find_gaps,
+    last_moving_frame,
     pearson,
     render_report,
     report_to_json,
@@ -796,3 +797,10 @@ def test_el_reposo_mide_cada_variante_de_puntos_y_ventana() -> None:
     assert v21 == pytest.approx(reposo.window_per_s)
     texto = render_report(analyze(records, [], CONFIG), {})
     assert "### 6.1 Variantes" in texto
+
+
+def test_el_ultimo_cuadro_en_movimiento_se_busca_hacia_atras() -> None:
+    velocidades = [None, 0.9, 0.9, 0.3, None, 0.1]
+
+    assert last_moving_frame(velocidades, before=6, start=0, threshold=0.6) == 2
+    assert last_moving_frame(velocidades, before=6, start=3, threshold=0.6) is None

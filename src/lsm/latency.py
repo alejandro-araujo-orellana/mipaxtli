@@ -19,16 +19,22 @@ from enum import StrEnum
 from itertools import pairwise
 from typing import Final
 
+from lsm.config import Config
 from lsm.segmentation import (
     EvidenceAccumulated,
+    FrameThresholds,
     LetterEmitted,
+    RejectionReason,
     SegmentationEvent,
     StateChanged,
     WindowDynamic,
     WindowRejected,
     WindowStable,
+    frames_from_ms,
 )
 from lsm.telemetry import SubStage, percentil
+from lsm.tracking_diagnostics import last_moving_frame
+from lsm.types import WindowOrigin
 
 #: Las etapas del bucle de la sesión de latencia, en orden. Cubren el bucle
 #: entero: su suma es el tiempo entre dos `inicio_ms` consecutivos.
@@ -258,4 +264,339 @@ def medir_edad(
         lecturas_en_cola=en_cola,
         medible=True,
         por_cuadro={c.indice: e for (c, _), e in zip(validos, edades, strict=True)},
+    )
+
+
+class Causa(StrEnum):
+    """Por qué esperó la máquina cada cuadro de B (spec §3.3)."""
+
+    ESTABILIDAD = "estabilidad"
+    ACUMULACION = "acumulacion"
+    COOLDOWN_RECHAZO = "cooldown_rechazo"
+    CERROJO = "cerrojo"
+    REPOSO_DE_CIERRE = "reposo_de_cierre"
+    HUECO_SOSTENIDO = "hueco_sostenido"
+    OTRA = "otra"
+
+
+#: Rechazos que suspenden la clasificación `reject_cooldown_frames` cuadros.
+_SUSPENDEN: Final = frozenset(
+    {
+        RejectionReason.LOW_CONFIDENCE.value,
+        RejectionReason.UNSTABLE_WINDOW.value,
+        RejectionReason.REPEATED_LETTER.value,
+        RejectionReason.FINAL_POSE_OF_REJECTED_STROKE.value,
+    }
+)
+#: De ellos, los que son un cerrojo y no una duda del clasificador.
+_CERROJOS: Final = frozenset(
+    {
+        RejectionReason.REPEATED_LETTER.value,
+        RejectionReason.FINAL_POSE_OF_REJECTED_STROKE.value,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Repeticion:
+    """Un tramo de la sesión guiada: los cuadros `[inicio, fin)` de una petición."""
+
+    prompt: str
+    repeticion: int
+    inicio: int
+    fin: int
+
+
+def repeticiones(cuadros: AbcSequence[CuadroMedido]) -> tuple[Repeticion, ...]:
+    """Los tramos de cada (letra, repetición); si se rehízo, solo el último.
+
+    BACKSPACE vuelve a pedir la repetición anterior: sus primeros cuadros
+    fueron el intento que se descartó.
+    """
+    tramos: dict[tuple[str, int], Repeticion] = {}
+    actual: tuple[str, int] | None = None
+    inicio = 0
+    for c in cuadros:
+        if c.prompt is None or c.repeticion is None:
+            actual = None
+            continue
+        clave = (c.prompt, c.repeticion)
+        if clave != actual:
+            actual, inicio = clave, c.indice
+        tramos[clave] = Repeticion(clave[0], clave[1], inicio, c.indice + 1)
+    return tuple(sorted(tramos.values(), key=lambda r: r.inicio))
+
+
+@dataclass(frozen=True, slots=True)
+class Muestra:
+    """Una letra bien emitida, con su latencia repartida en A + B + C + D."""
+
+    prompt: str
+    repeticion: int
+    dinamica: bool
+    #: Cuadro del fin de la seña (spec §3.1).
+    fin: int
+    #: `frame_index` de la emisión y cuadro del bucle en que se consumió.
+    emision: int
+    visto_en: int
+    a_ms: float
+    a_medida: bool
+    b_ms: float
+    b_por_causa: Mapping[str, float]
+    b_cuadros_por_causa: Mapping[str, int]
+    b_cuadros: int
+    #: Cuadros de B cuya lectura de cámara volvió casi al instante.
+    b_limitados_por_computo: int
+    c_ms: float
+    c_por_etapa: Mapping[str, float]
+    d_ms: float
+    d_por_etapa: Mapping[str, float]
+    llamadas_knn: int
+
+    @property
+    def total_ms(self) -> float:
+        return self.a_ms + self.b_ms + self.c_ms + self.d_ms
+
+
+@dataclass(frozen=True, slots=True)
+class Desglose:
+    muestras: tuple[Muestra, ...]
+    #: (letra, repetición) sin ninguna emisión de la letra pedida.
+    sin_letra: tuple[tuple[str, int], ...]
+    #: (letra, repetición, emitida) por cada emisión de otra letra.
+    erroneas: tuple[tuple[str, int, str], ...]
+    #: (letra, repetición) emitida bien pero sin fin de seña ubicable o sin el
+    #: cuadro siguiente que la mostraría (la sesión se cortó).
+    sin_fin: tuple[tuple[str, int], ...]
+
+
+def espera_dinamica_esperada_ms(config: Config, fps: float) -> float:
+    """B esperado en una dinámica que para en seco (spec §3.3).
+
+    Desde el último cuadro en movimiento (ventana de `velocity_window_ms`) la
+    ventana de cierre sigue viendo el trazo `closing − velocity` cuadros más, y
+    después hacen falta `motion_confirm_low` cuadros de reposo:
+    `L + c − v` cuadros a la tasa de la sesión.
+    """
+    s = config.segmentation
+    cuadros = (
+        frames_from_ms(s.motion_confirm_low_ms, fps)
+        + frames_from_ms(s.closing_window_ms, fps)
+        - frames_from_ms(s.velocity_window_ms, fps)
+    )
+    return cuadros * 1000.0 / fps
+
+
+def desglosar(
+    cuadros: AbcSequence[CuadroMedido],
+    eventos: AbcSequence[EventoMedido],
+    llamadas: AbcSequence[LlamadaClasificacion],
+    edad: EdadCuadros,
+    config: Config,
+    fps: float,
+) -> Desglose:
+    """Reparte la latencia de cada letra bien emitida (spec §3)."""
+    for i, c in enumerate(cuadros):
+        if c.indice != i:
+            msg = f"el cuadro en la posición {i} dice ser el {c.indice}"
+            raise ValueError(msg)
+    umbrales = FrameThresholds.from_config(config, fps)
+    velocidades = [c.velocidad_ventana for c in cuadros]
+    intervalo = intervalo_del_bucle(cuadros)
+    rapida = (
+        config.latency.fast_read_fraction * intervalo if intervalo is not None else None
+    )
+
+    muestras: list[Muestra] = []
+    sin_letra: list[tuple[str, int]] = []
+    erroneas: list[tuple[str, int, str]] = []
+    sin_fin: list[tuple[str, int]] = []
+    for rep in repeticiones(cuadros):
+        propias = [
+            e
+            for e in eventos
+            if e.tipo is TipoEvento.LETTER_EMITTED
+            and rep.inicio <= e.visto_en < rep.fin
+        ]
+        erroneas.extend(
+            (rep.prompt, rep.repeticion, e.etiqueta or "")
+            for e in propias
+            if e.etiqueta != rep.prompt
+        )
+        emision = next((e for e in propias if e.etiqueta == rep.prompt), None)
+        if emision is None:
+            sin_letra.append((rep.prompt, rep.repeticion))
+            continue
+        dinamica = emision.origen == WindowOrigin.DYNAMIC.value
+        fin: int | None
+        llegada: int | None
+        if dinamica:
+            fin = _fin_dinamica(eventos, emision, velocidades, rep.inicio, config)
+            llegada = fin
+        else:
+            estable = _fin_estatica(eventos, emision)
+            fin, llegada = estable if estable is not None else (None, None)
+        j = emision.visto_en
+        if (
+            fin is None
+            or llegada is None
+            or j + 1 >= len(cuadros)
+            or cuadros[j].segmentacion_fin_ms is None
+        ):
+            sin_fin.append((rep.prompt, rep.repeticion))
+            continue
+        causas = (
+            dict.fromkeys(range(fin + 1, emision.cuadro + 1), Causa.REPOSO_DE_CIERRE)
+            if dinamica
+            else _causas_estaticas(eventos, fin, llegada, emision.cuadro, umbrales)
+        )
+        muestras.append(
+            _muestra(
+                rep, emision, fin, dinamica, causas, cuadros, llamadas, edad, rapida
+            )
+        )
+    return Desglose(
+        muestras=tuple(muestras),
+        sin_letra=tuple(sin_letra),
+        erroneas=tuple(erroneas),
+        sin_fin=tuple(sin_fin),
+    )
+
+
+def _fin_dinamica(
+    eventos: AbcSequence[EventoMedido],
+    emision: EventoMedido,
+    velocidades: AbcSequence[float | None],
+    inicio: int,
+    config: Config,
+) -> int | None:
+    """El último cuadro en movimiento antes del `WindowDynamic` de la emisión."""
+    trazo = next(
+        (
+            e
+            for e in eventos
+            if e.tipo is TipoEvento.WINDOW_DYNAMIC and e.cuadro == emision.cuadro
+        ),
+        None,
+    )
+    if trazo is None:
+        return None
+    return last_moving_frame(
+        velocidades, trazo.cuadro, inicio, config.segmentation.motion_threshold_per_s
+    )
+
+
+def _fin_estatica(
+    eventos: AbcSequence[EventoMedido], emision: EventoMedido
+) -> tuple[int, int] | None:
+    """(llegada a la pose, cuadro del `WindowStable`) del episodio de la emisión.
+
+    El último `WindowStable` antes de la emisión. Si entre los dos la máquina
+    salió de STABLE, el episodio se rompió y no hay llegada que atribuir.
+    """
+    posicion = list(eventos).index(emision)
+    for e in reversed(eventos[:posicion]):
+        if e.tipo is TipoEvento.STATE_CHANGED and e.anterior == "STABLE":
+            return None
+        if e.tipo is TipoEvento.WINDOW_STABLE:
+            return e.cuadro - e.largo_ventana + 1, e.cuadro
+    return None
+
+
+def _causas_estaticas(
+    eventos: AbcSequence[EventoMedido],
+    fin: int,
+    estable: int,
+    emision: int,
+    umbrales: FrameThresholds,
+) -> dict[int, Causa]:
+    """La causa de cada cuadro `fin+1 … emision` de una estática (spec §3.3)."""
+    acumulados = {
+        e.cuadro
+        for e in eventos
+        if e.tipo is TipoEvento.EVIDENCE_ACCUMULATED and fin < e.cuadro <= emision
+    }
+    suspendidos: dict[int, Causa] = {}
+    for e in eventos:
+        if (
+            e.tipo is TipoEvento.WINDOW_REJECTED
+            and fin < e.cuadro <= emision
+            and e.motivo in _SUSPENDEN
+        ):
+            causa = Causa.CERROJO if e.motivo in _CERROJOS else Causa.COOLDOWN_RECHAZO
+            for k in range(e.cuadro, e.cuadro + umbrales.reject_cooldown_frames + 1):
+                suspendidos[k] = causa
+    causas: dict[int, Causa] = {}
+    for i in range(fin + 1, emision + 1):
+        if i <= estable:
+            causas[i] = Causa.ESTABILIDAD
+        elif i in acumulados:
+            causas[i] = Causa.ACUMULACION
+        elif i in suspendidos:
+            causas[i] = suspendidos[i]
+        elif i == emision:
+            # El cuadro que emite llegó esperando lo mismo que el anterior.
+            causas[i] = causas.get(i - 1, Causa.ESTABILIDAD)
+        else:
+            causas[i] = Causa.OTRA
+    return causas
+
+
+def _muestra(
+    rep: Repeticion,
+    emision: EventoMedido,
+    fin: int,
+    dinamica: bool,
+    causas: Mapping[int, Causa],
+    cuadros: AbcSequence[CuadroMedido],
+    llamadas: AbcSequence[LlamadaClasificacion],
+    edad: EdadCuadros,
+    rapida: float | None,
+) -> Muestra:
+    j = emision.visto_en
+    b_ms: dict[str, float] = {}
+    b_n: dict[str, int] = {}
+    for i, causa in causas.items():
+        dt = cuadros[i].recibido_ms - cuadros[i - 1].recibido_ms
+        b_ms[causa.value] = b_ms.get(causa.value, 0.0) + dt
+        b_n[causa.value] = b_n.get(causa.value, 0) + 1
+    if j > emision.cuadro:
+        hueco = Causa.HUECO_SOSTENIDO.value
+        b_ms[hueco] = cuadros[j].recibido_ms - cuadros[emision.cuadro].recibido_ms
+        b_n[hueco] = j - emision.cuadro
+
+    actual, siguiente = cuadros[j], cuadros[j + 1]
+    fin_seg = actual.segmentacion_fin_ms
+    if fin_seg is None:  # lo descartó `desglosar`; aquí solo se estrecha el tipo
+        msg = f"el cuadro {j} no tiene segmentación medida"
+        raise ValueError(msg)
+    etapas_d = siguiente.etapas()
+    return Muestra(
+        prompt=rep.prompt,
+        repeticion=rep.repeticion,
+        dinamica=dinamica,
+        fin=fin,
+        emision=emision.cuadro,
+        visto_en=j,
+        a_ms=edad.por_cuadro.get(fin, 0.0),
+        a_medida=fin in edad.por_cuadro,
+        b_ms=cuadros[j].recibido_ms - cuadros[fin].recibido_ms,
+        b_por_causa=b_ms,
+        b_cuadros_por_causa=b_n,
+        b_cuadros=j - fin,
+        b_limitados_por_computo=sum(
+            1
+            for i in range(fin + 1, j + 1)
+            if rapida is not None and cuadros[i].lectura_ms < rapida
+        ),
+        c_ms=fin_seg - actual.recibido_ms,
+        c_por_etapa={k: v for k, v in actual.etapas().items() if k != "camara"},
+        d_ms=siguiente.presentacion_fin_ms - siguiente.inicio_ms,
+        d_por_etapa={k: etapas_d[k] for k in ETAPAS_DEL_BUCLE[:5]},
+        llamadas_knn=sum(
+            1
+            for ll in llamadas
+            if ll.origen == WindowOrigin.STABLE.value
+            and rep.inicio <= ll.visto_en <= j
+        ),
     )

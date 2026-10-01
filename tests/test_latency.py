@@ -8,16 +8,31 @@ from __future__ import annotations
 
 import pytest
 
+from lsm.config import Config
 from lsm.latency import (
+    Causa,
     CuadroMedido,
+    EdadCuadros,
     EventoMedido,
+    LlamadaClasificacion,
     TipoEvento,
+    desglosar,
+    espera_dinamica_esperada_ms,
     evento_medido,
     medir_edad,
+    repeticiones,
 )
-from lsm.segmentation import LetterEmitted, State, StateChanged
+from lsm.segmentation import (
+    LetterEmitted,
+    RejectionReason,
+    State,
+    StateChanged,
+    frames_from_ms,
+    run_segmentation,
+)
 from lsm.synthetic import canonical_hand, to_frame, translated
-from lsm.types import Prediction, Sequence, WindowOrigin
+from lsm.tracking_diagnostics import velocity_between
+from lsm.types import Prediction, RawFrame, Sequence, WindowOrigin
 
 FPS = 30.0
 PASO = 1000.0 / FPS
@@ -162,3 +177,274 @@ def test_una_marca_que_no_avanza_se_descarta() -> None:
     cuadros = [cuadro(i, driver=500.0) for i in range(4)]
 
     assert not medir_edad(cuadros, fast_read_fraction=0.25).medible
+
+
+# --------------------------------------------------------------------------- #
+# Fin de seña y reparto A/B/C/D
+# --------------------------------------------------------------------------- #
+
+
+def _ms(cuadros: int) -> float:
+    return cuadros * 1000.0 / FPS
+
+
+def _config(*, ventana: int = 1, cierre: int = 1) -> Config:
+    """Umbrales apretados a 30 fps, como los de `tests/test_segmentation.py`."""
+    return Config.model_validate(
+        {
+            "plausibility": {"enabled": False},
+            "smoothing": {"enabled": False},
+            "segmentation": {
+                "buffer_ms": _ms(6),
+                "stable_ms": _ms(2),
+                "emit_cooldown_ms": _ms(3),
+                "reject_cooldown_ms": _ms(2),
+                "missing_to_idle_ms": _ms(2),
+                "tracking_max_gap_ms": 0.0,
+                "stable_max_gap_ms": 0.0,
+                "min_confidence": 0.6,
+                "high_confidence": 0.9,
+                "velocity_threshold_per_s": 0.02 * FPS,
+                "motion_threshold_per_s": 0.025 * FPS,
+                "velocity_window_ms": _ms(ventana),
+                "closing_window_ms": _ms(cierre),
+                "motion_min_ms": _ms(4),
+                "motion_confirm_low_ms": _ms(4),
+                "motion_max_ms": _ms(30),
+            },
+        }
+    )
+
+
+SIN_EDAD = EdadCuadros((), (), None, None, False, {})
+
+
+def _mano(x: float, y: float = 300.0) -> RawFrame:
+    return to_frame(translated(canonical_hand(), x, y), width=1280, height=720)
+
+
+def _velocidades(flujo: list[RawFrame], config: Config) -> list[float | None]:
+    """La velocidad de ventana por segundo, como la del diagnóstico §5.1."""
+    v = frames_from_ms(config.segmentation.velocity_window_ms, FPS)
+    salida: list[float | None] = []
+    for i, frame in enumerate(flujo):
+        d = velocity_between(flujo[i - v], frame, config) if i >= v else None
+        salida.append(None if d is None else d * FPS / v)
+    return salida
+
+
+def _dinamica_guionizada(
+    config: Config, paso_px: float
+) -> tuple[list[CuadroMedido], list[EventoMedido]]:
+    """Un trazo de 8 cuadros que para en seco, y la mano quieta 14 más."""
+    trazo = [_mano(400.0 + paso_px * k) for k in range(9)]
+    flujo = [*trazo, *([trazo[-1]] * 14)]
+    velocidades = _velocidades(flujo, config)
+    cuadros = [
+        cuadro(i, velocidad=velocidades[i], prompt="J") for i in range(len(flujo))
+    ]
+
+    def clasifica(_s: Sequence, origen: WindowOrigin) -> Prediction:
+        etiqueta = "J" if origen is WindowOrigin.DYNAMIC else "I"
+        return Prediction(label=etiqueta, confidence=0.95)
+
+    eventos = [
+        m
+        for e in run_segmentation(iter(flujo), config, clasifica, fps=FPS)
+        if (m := evento_medido(e, visto_en=e.frame_index)) is not None
+    ]
+    return cuadros, eventos
+
+
+@pytest.mark.parametrize(
+    ("ventana", "cierre", "paso_px"),
+    [(1, 3, 10.0), (3, 5, 20.0)],
+    ids=["ventana-1", "ventana-100ms-cierre-150ms"],
+)
+def test_b_de_una_dinamica_es_el_reposo_de_cierre_mas_la_ventana_de_cierre(
+    ventana: int, cierre: int, paso_px: float
+) -> None:
+    """El encargo: B = motion_confirm_low_ms + lo que tarda en cerrar la
+    ventana de cierre, contado desde el último cuadro en movimiento (§5.1)."""
+    config = _config(ventana=ventana, cierre=cierre)
+    cuadros, eventos = _dinamica_guionizada(config, paso_px)
+
+    desglose = desglosar(cuadros, eventos, [], SIN_EDAD, config, FPS)
+
+    (muestra,) = desglose.muestras
+    esperado = espera_dinamica_esperada_ms(config, FPS)
+    assert esperado == pytest.approx(_ms(4 + cierre - ventana))
+    assert muestra.dinamica
+    assert muestra.fin == 8 + (ventana - 1)  # el último cuadro en movimiento
+    assert muestra.b_ms == pytest.approx(esperado)
+    assert muestra.b_por_causa == pytest.approx(
+        {Causa.REPOSO_DE_CIERRE.value: esperado}
+    )
+
+
+def test_la_espera_esperada_con_la_configuracion_de_produccion() -> None:
+    config = Config.model_validate(
+        {
+            "segmentation": {
+                "motion_confirm_low_ms": 667.0,
+                "closing_window_ms": 150.0,
+                "velocity_window_ms": 100.0,
+            }
+        }
+    )
+
+    # A 25 fps: 17 + 4 - 3 = 18 cuadros de 40 ms.
+    assert espera_dinamica_esperada_ms(config, 25.0) == pytest.approx(720.0)
+
+
+def test_b_de_una_estatica_se_reparte_entre_estabilidad_acumulacion_y_cooldown() -> (
+    None
+):
+    config = _config()
+    cuadros = [cuadro(i, paso=40.0) for i in range(20)]
+    eventos = [
+        EventoMedido(TipoEvento.WINDOW_STABLE, cuadro=10, visto_en=10, largo_ventana=3),
+        EventoMedido(
+            TipoEvento.EVIDENCE_ACCUMULATED,
+            cuadro=11,
+            visto_en=11,
+            etiqueta="A",
+            largo_ventana=4,
+        ),
+        EventoMedido(
+            TipoEvento.EVIDENCE_ACCUMULATED,
+            cuadro=12,
+            visto_en=12,
+            etiqueta="A",
+            largo_ventana=5,
+        ),
+        EventoMedido(
+            TipoEvento.WINDOW_REJECTED,
+            cuadro=13,
+            visto_en=13,
+            motivo=RejectionReason.LOW_CONFIDENCE.value,
+        ),
+        # Recortada en T_max: su largo NO dice dónde llegó la mano.
+        EventoMedido(
+            TipoEvento.LETTER_EMITTED,
+            cuadro=16,
+            visto_en=16,
+            etiqueta="A",
+            origen="STABLE",
+            largo_ventana=5,
+        ),
+    ]
+
+    (muestra,) = desglosar(cuadros, eventos, [], SIN_EDAD, config, FPS).muestras
+
+    assert muestra.fin == 8  # WindowStable 10, ventana de 3: llegó en el 8
+    assert not muestra.dinamica
+    assert muestra.b_ms == pytest.approx(8 * 40.0)
+    assert muestra.b_por_causa == pytest.approx(
+        {
+            Causa.ESTABILIDAD.value: 80.0,  # cuadros 9 y 10
+            Causa.ACUMULACION.value: 80.0,  # 11 y 12
+            Causa.COOLDOWN_RECHAZO.value: 160.0,  # 13, 14, 15 y el 16 que lo sigue
+        }
+    )
+    assert muestra.b_cuadros_por_causa[Causa.COOLDOWN_RECHAZO.value] == 4
+
+
+def _emision_estatica(cuadro_: int, visto_en: int) -> list[EventoMedido]:
+    return [
+        EventoMedido(
+            TipoEvento.WINDOW_STABLE, cuadro=cuadro_, visto_en=cuadro_, largo_ventana=2
+        ),
+        EventoMedido(
+            TipoEvento.LETTER_EMITTED,
+            cuadro=cuadro_,
+            visto_en=visto_en,
+            etiqueta="A",
+            origen="STABLE",
+            largo_ventana=2,
+        ),
+    ]
+
+
+def test_un_hueco_sostenido_alarga_b_hasta_el_cuadro_en_que_se_vio() -> None:
+    config = _config()
+    cuadros = [cuadro(i, paso=40.0) for i in range(20)]
+
+    (muestra,) = desglosar(
+        cuadros, _emision_estatica(10, 12), [], SIN_EDAD, config, FPS
+    ).muestras
+
+    assert muestra.visto_en == 12
+    assert muestra.b_por_causa[Causa.HUECO_SOSTENIDO.value] == pytest.approx(80.0)
+    assert muestra.b_ms == pytest.approx((12 - 9) * 40.0)
+
+
+def test_a_mas_b_mas_c_mas_d_es_el_total_exacto() -> None:
+    config = _config()
+    cuadros = [cuadro(i, paso=40.0) for i in range(20)]
+    edad = EdadCuadros((5.0,), (0,), 40.0, None, True, {9: 5.0})
+    llamadas = [
+        LlamadaClasificacion(visto_en=10, origen="STABLE", ms=0.4, plantillas=0)
+    ]
+
+    (m,) = desglosar(
+        cuadros, _emision_estatica(10, 10), llamadas, edad, config, FPS
+    ).muestras
+
+    fin_seg = cuadros[10].segmentacion_fin_ms
+    assert fin_seg is not None
+    assert m.a_ms == 5.0
+    assert m.a_medida
+    assert m.total_ms == pytest.approx(
+        cuadros[11].presentacion_fin_ms - cuadros[9].recibido_ms + 5.0
+    )
+    assert m.c_ms == pytest.approx(fin_seg - cuadros[10].recibido_ms)
+    assert m.d_ms == pytest.approx(
+        cuadros[11].presentacion_fin_ms - cuadros[11].inicio_ms
+    )
+    assert m.llamadas_knn == 1
+
+
+def test_repeticiones_rehechas_cuentan_solo_el_ultimo_tramo() -> None:
+    cuadros = [
+        *(cuadro(i, prompt="A", repeticion=1) for i in range(0, 3)),
+        *(cuadro(i, prompt="A", repeticion=2) for i in range(3, 5)),
+        *(cuadro(i, prompt="A", repeticion=1) for i in range(5, 9)),
+        *(cuadro(i, prompt=None, repeticion=None) for i in range(9, 10)),
+    ]
+
+    tramos = repeticiones(cuadros)
+
+    assert [(t.prompt, t.repeticion, t.inicio, t.fin) for t in tramos] == [
+        ("A", 2, 3, 5),
+        ("A", 1, 5, 9),
+    ]
+
+
+def test_sin_letra_letra_equivocada_y_sesion_cortada() -> None:
+    config = _config()
+    cuadros = [
+        *(cuadro(i, paso=40.0, prompt="A", repeticion=1) for i in range(0, 6)),
+        *(cuadro(i, paso=40.0, prompt="A", repeticion=2) for i in range(6, 12)),
+        *(cuadro(i, paso=40.0, prompt="A", repeticion=3) for i in range(12, 16)),
+    ]
+    eventos = [
+        EventoMedido(TipoEvento.WINDOW_STABLE, cuadro=8, visto_en=8, largo_ventana=2),
+        EventoMedido(
+            TipoEvento.LETTER_EMITTED,
+            cuadro=8,
+            visto_en=8,
+            etiqueta="S",
+            origen="STABLE",
+            largo_ventana=2,
+        ),
+        # Emitida en el último cuadro: no hay `e + 1` que la muestre.
+        *_emision_estatica(15, 15),
+    ]
+
+    desglose = desglosar(cuadros, eventos, [], SIN_EDAD, config, FPS)
+
+    assert desglose.muestras == ()
+    assert desglose.sin_letra == (("A", 1), ("A", 2))
+    assert desglose.erroneas == (("A", 2, "S"),)
+    assert desglose.sin_fin == (("A", 3),)

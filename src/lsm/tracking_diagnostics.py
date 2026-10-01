@@ -869,6 +869,24 @@ def summarize_repetitions(
     return tuple(filas)
 
 
+def last_moving_frame(
+    velocities: Sequence[float | None], before: int, start: int, threshold: float
+) -> int | None:
+    """El último cuadro de `[start, before)` con velocidad ≥ `threshold`.
+
+    Es la definición de «fin del trazo» de la latencia de la §5.1, y la que usa
+    el desglose de latencia (`lsm.latency`): los dos tienen que medir lo mismo.
+    """
+    return next(
+        (
+            i
+            for i in range(before - 1, start - 1, -1)
+            if (v := velocities[i]) is not None and v >= threshold
+        ),
+        None,
+    )
+
+
 def _stroke_latencies(
     records: Sequence[FrameRecord],
     events: Sequence[SessionEvent],
@@ -876,18 +894,13 @@ def _stroke_latencies(
     motion_threshold_per_s: float,
 ) -> tuple[float, ...]:
     """Fin del trazo → entrega, en ms, por cada `WindowDynamic`."""
+    velocidades = [r.velocity_window for r in records]
     latencias: list[float] = []
     for e in events:
         if e.kind != "WindowDynamic" or e.frame_index >= len(records):
             continue
-        fin = next(
-            (
-                i
-                for i in range(e.frame_index - 1, start - 1, -1)
-                if (v := records[i].velocity_window) is not None
-                and v >= motion_threshold_per_s
-            ),
-            None,
+        fin = last_moving_frame(
+            velocidades, e.frame_index, start, motion_threshold_per_s
         )
         if fin is not None:
             latencias.append(records[e.frame_index].wall_ms - records[fin].wall_ms)
