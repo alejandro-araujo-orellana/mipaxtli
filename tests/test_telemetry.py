@@ -20,7 +20,9 @@ from lsm.telemetry import (
     Cronometro,
     FrameTiming,
     Medicion,
+    Sonda,
     Stage,
+    SubStage,
     percentil,
     render_fps,
     render_resumen,
@@ -396,3 +398,37 @@ def test_sin_medida_no_hay_nada_que_denunciar() -> None:
     """Antes del primer cuadro no se sabe la tasa. Avisar ahi seria avisar
     siempre, durante el primer segundo de cada sesion."""
     assert not tasa_insuficiente(None, minimo=12.0)
+
+
+def test_la_sonda_acumula_por_subetapa_y_se_vacia_al_cerrar() -> None:
+    tiempos = iter([0.0, 0.002, 0.010, 0.013, 0.020, 0.021])
+    sonda = Sonda(reloj=lambda: next(tiempos))
+
+    with sonda.medir(SubStage.FEATURES):
+        pass
+    with sonda.medir(SubStage.ONE_EURO):
+        pass
+    with sonda.medir(SubStage.FEATURES):
+        pass
+
+    assert sonda.cerrar() == pytest.approx(
+        {SubStage.FEATURES: 0.003, SubStage.ONE_EURO: 0.003}
+    )
+    assert sonda.cerrar() == {}
+
+
+def test_la_sonda_mide_aunque_la_etapa_lance() -> None:
+    tiempos = iter([1.0, 1.5])
+    sonda = Sonda(reloj=lambda: next(tiempos))
+
+    with pytest.raises(RuntimeError), sonda.medir(SubStage.RELLENO):
+        raise RuntimeError("falla dentro")
+
+    assert sonda.cerrar() == pytest.approx({SubStage.RELLENO: 0.5})
+
+
+def test_la_sonda_rechaza_una_duracion_negativa() -> None:
+    sonda = Sonda(reloj=lambda: 0.0)
+
+    with pytest.raises(ValueError, match="negativa"):
+        sonda.sumar(SubStage.CLASIFICACION, -0.001)

@@ -44,7 +44,8 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Final
@@ -477,3 +478,57 @@ def segundos_restantes(*, duracion: float, transcurrido: float) -> float:
     `--medir-fps`.
     """
     return max(0.0, duracion - transcurrido)
+
+
+class SubStage(StrEnum):
+    """Lo que la sonda reparte **dentro** de la etapa `segmentacion` (ADR 0036).
+
+    No es una `Stage`: no cubre el bucle, sino trozos de una etapa. Lo que la
+    segmentación tarda fuera de estas cinco es la máquina de estados, y se
+    obtiene por diferencia.
+    """
+
+    PLAUSIBILIDAD = "plausibilidad"
+    ONE_EURO = "one_euro"
+    RELLENO = "relleno"
+    FEATURES = "features"
+    CLASIFICACION = "clasificacion"
+
+
+@dataclass
+class Sonda:
+    """Acumula, cuadro a cuadro, lo que tarda cada `SubStage`.
+
+    El reloj entra **inyectado**, como en `Cronometro`: este módulo no llama a
+    `time`, y los tests guionizan el tiempo. Quien la pasa a `run_segmentation`
+    llama a `cerrar()` cuando el cuadro termina.
+    """
+
+    reloj: Callable[[], float]
+
+    _acumulado: dict[SubStage, float] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def sumar(self, etapa: SubStage, segundos: float) -> None:
+        if segundos < 0.0 or math.isnan(segundos):
+            msg = (
+                f"la subetapa {etapa.value} midió una duración negativa o no "
+                f"numérica ({segundos!r}): el reloj no es monótono"
+            )
+            raise ValueError(msg)
+        self._acumulado[etapa] = self._acumulado.get(etapa, 0.0) + segundos
+
+    @contextmanager
+    def medir(self, etapa: SubStage) -> Iterator[None]:
+        inicio = self.reloj()
+        try:
+            yield
+        finally:
+            self.sumar(etapa, self.reloj() - inicio)
+
+    def cerrar(self) -> dict[SubStage, float]:
+        """Lo acumulado desde el último `cerrar`, en segundos; y vuelve a cero."""
+        acumulado = self._acumulado
+        self._acumulado = {}
+        return acumulado
