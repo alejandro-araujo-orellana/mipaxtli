@@ -13,13 +13,21 @@ Código puro: sin cámara, sin disco, sin `time`. El reloj y la I/O son del CLI
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import pairwise
 from typing import Final
 
+from lsm.classifiers.dynamic_dtw import (
+    DynamicDtwClassifier,
+    Rows,
+    Template,
+    dtw_distance,
+    dynamic_rows,
+    label_distances,
+)
 from lsm.config import Config
 from lsm.segmentation import (
     EvidenceAccumulated,
@@ -35,7 +43,7 @@ from lsm.segmentation import (
 )
 from lsm.telemetry import SubStage, percentil
 from lsm.tracking_diagnostics import last_moving_frame
-from lsm.types import WindowOrigin
+from lsm.types import Sample, WindowOrigin
 from lsm.vocabulary import DYNAMIC_LABELS
 
 #: Las etapas del bucle de la sesión de latencia, en orden. Cubren el bucle
@@ -921,11 +929,161 @@ def _etapas_por_clase(
     return salida
 
 
+# --------------------------------------------------------------------------- #
+# Escalado del DTW (spec §5)
+# --------------------------------------------------------------------------- #
+
+
+def ajuste_lineal(
+    xs: AbcSequence[float], ys: AbcSequence[float]
+) -> tuple[float, float, float | None]:
+    """Mínimos cuadrados `y = a + b·x`; R² `None` si x o y no varían."""
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0.0:
+        return my, 0.0, None
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / sxx
+    a = my - b * mx
+    syy = sum((y - my) ** 2 for y in ys)
+    if syy == 0.0:
+        return a, b, None
+    residuo = sum((y - (a + b * x)) ** 2 for x, y in zip(xs, ys, strict=True))
+    return a, b, 1.0 - residuo / syy
+
+
+@dataclass(frozen=True, slots=True)
+class PuntoEscalado:
+    plantillas: int
+    ms: Cuantiles
+
+
 @dataclass(frozen=True, slots=True)
 class Escalado:
-    """Resultado del benchmark del DTW (Task 8 lo completa)."""
+    """El costo del DTW según cuántas plantillas compara (spec §5)."""
+
+    extraccion_ms: Cuantiles
+    comparacion_ms: Cuantiles
+    puntos: tuple[PuntoEscalado, ...]
+    a_ms: float
+    b_ms: float
+    r2: float | None
+    #: Mediana, sobre las consultas, de las plantillas de hoy y de todas.
+    actuales: int
+    todas: int
+    consultas: int
+
+
+def medir_escalado(
+    muestras: AbcSequence[Sample], config: Config, reloj: Callable[[], float]
+) -> Escalado | None:
+    """Cuánto tarda un trazo contra N plantillas, para N de hoy a todas.
+
+    Cada consulta se compara solo contra muestras de **otras** personas, como
+    en leave-one-signer-out: contra sí misma la distancia es cero y el tiempo
+    no cambia, pero el número de plantillas sí sería el de otro corpus.
+    """
+    lat = config.latency
+    qs = lat.percentiles
+    band = config.dtw.band_radius
+
+    filas: list[tuple[Sample, Rows]] = []
+    extraccion: list[float] = []
+    for muestra in sorted(
+        muestras, key=lambda s: (s.signer_id, s.label, s.session_id, s.timestamp)
+    ):
+        inicio = reloj()
+        rows = dynamic_rows(muestra.sequence, config)
+        extraccion.append((reloj() - inicio) * 1000.0)
+        if rows is not None:
+            filas.append((muestra, rows))
+    if not filas:
+        return None
+
+    salto = max(1, len(filas) // lat.scaling_queries)
+    consultas = filas[::salto][: lat.scaling_queries]
+    actuales_por_persona: dict[str, tuple[Template, ...]] = {}
+    observaciones: dict[int, list[float]] = {}
+    comparaciones: list[float] = []
+    actuales: list[int] = []
+    todas: list[int] = []
+    for consulta, rows in consultas:
+        otras = [(s, r) for s, r in filas if s.signer_id != consulta.signer_id]
+        if not otras:
+            continue
+        pozo = tuple(Template(s.label, s.signer_id, r) for s, r in otras)
+        if consulta.signer_id not in actuales_por_persona:
+            modelo = DynamicDtwClassifier(config=config)
+            modelo.fit([s for s, _ in otras])
+            actuales_por_persona[consulta.signer_id] = modelo.templates
+        hoy = actuales_por_persona[consulta.signer_id]
+        actuales.append(len(hoy))
+        todas.append(len(pozo))
+        tamanos = {min(n, len(pozo)) for n in lat.scaling_sizes} | {len(pozo)}
+        juegos = {n: pozo[:n] for n in tamanos} | {len(hoy): hoy}
+        for n, plantillas in juegos.items():
+            for _ in range(lat.scaling_repeats):
+                inicio = reloj()
+                label_distances(rows, plantillas, band)
+                observaciones.setdefault(n, []).append((reloj() - inicio) * 1000.0)
+        for plantilla in pozo[: max(lat.scaling_sizes)]:
+            inicio = reloj()
+            dtw_distance(rows, plantilla.rows, band)
+            comparaciones.append((reloj() - inicio) * 1000.0)
+    if not observaciones:
+        return None
+
+    xs = [float(n) for n, v in observaciones.items() for _ in v]
+    ys = [y for v in observaciones.values() for y in v]
+    a, b, r2 = ajuste_lineal(xs, ys)
+    return Escalado(
+        extraccion_ms=cuantiles(extraccion, qs),
+        comparacion_ms=cuantiles(comparaciones, qs),
+        puntos=tuple(
+            PuntoEscalado(n, cuantiles(v, qs)) for n, v in sorted(observaciones.items())
+        ),
+        a_ms=a,
+        b_ms=b,
+        r2=r2,
+        actuales=round(percentil([float(x) for x in actuales], 0.5)),
+        todas=round(percentil([float(x) for x in todas], 0.5)),
+        consultas=len(actuales),
+    )
 
 
 def render_escalado(escalado: Escalado, cab_q: AbcSequence[str]) -> list[str]:
-    del escalado, cab_q
-    return []
+    def proyeccion(n: int) -> str:
+        return f"{escalado.a_ms + escalado.b_ms * n:.1f}"
+
+    r2 = "—" if escalado.r2 is None else f"{escalado.r2:.3f}"
+    medidas = [
+        [
+            "extracción + remuestreo (ms)",
+            str(escalado.extraccion_ms.n),
+            *_q(escalado.extraccion_ms, 2),
+        ],
+        [
+            "una comparación DTW (ms)",
+            str(escalado.comparacion_ms.n),
+            *_q(escalado.comparacion_ms, 3),
+        ],
+    ]
+    puntos = [[str(p.plantillas), str(p.ms.n), *_q(p.ms, 2)] for p in escalado.puntos]
+    return [
+        f"{escalado.consultas} consultas, cada una contra las muestras de las otras "
+        f"personas. Plantillas de hoy (mediana): {escalado.actuales}; todas: "
+        f"{escalado.todas}.",
+        "",
+        _tabla(["medida", "n", *cab_q], medidas),
+        "",
+        _tabla(["plantillas", "n", *[f"ms {c}" for c in cab_q]], puntos),
+        "",
+        f"Ajuste: t = {escalado.a_ms:.2f} + {escalado.b_ms:.4f} · N ms (R² {r2}). "
+        f"Proyección: {proyeccion(escalado.actuales)} ms con las de hoy, "
+        f"{proyeccion(escalado.todas)} ms con todas, "
+        f"{proyeccion(2 * escalado.todas)} ms con el doble de dataset y "
+        f"{proyeccion(5 * escalado.todas)} ms con cinco veces.",
+        "",
+        "Es Python. En el navegador cambia la constante, no la pendiente: "
+        "O(N · T_ref · (2r+1) · 45).",
+    ]

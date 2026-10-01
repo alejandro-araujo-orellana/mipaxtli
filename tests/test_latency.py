@@ -6,6 +6,8 @@ secuencias sintéticas cuando lo que se prueba es su tiempo.
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from lsm.config import Config
@@ -16,12 +18,15 @@ from lsm.latency import (
     EventoMedido,
     LlamadaClasificacion,
     TipoEvento,
+    ajuste_lineal,
     avisos,
     cuantiles,
     desglosar,
     espera_dinamica_esperada_ms,
     evento_medido,
     medir_edad,
+    medir_escalado,
+    render_escalado,
     render_reporte,
     repeticiones,
 )
@@ -33,7 +38,12 @@ from lsm.segmentation import (
     frames_from_ms,
     run_segmentation,
 )
-from lsm.synthetic import canonical_hand, to_frame, translated
+from lsm.synthetic import (
+    canonical_hand,
+    synthetic_dynamic_samples,
+    to_frame,
+    translated,
+)
 from lsm.tracking_diagnostics import velocity_between
 from lsm.types import Prediction, RawFrame, Sequence, WindowOrigin
 
@@ -512,3 +522,55 @@ def test_avisa_si_b_de_dinamicas_se_aparta_del_valor_esperado() -> None:
     crudo["latency"]["dynamic_wait_tolerance_ms"] = 1.0
     crudo["segmentation"]["closing_window_ms"] = _ms(5)
     assert sobre_b(Config.model_validate(crudo))
+
+
+# --------------------------------------------------------------------------- #
+# Escalado del DTW
+# --------------------------------------------------------------------------- #
+
+
+def test_el_ajuste_lineal_recupera_la_recta_exacta() -> None:
+    a, b, r2 = ajuste_lineal([1.0, 2.0, 4.0], [3.0, 5.0, 9.0])
+
+    assert (a, b) == pytest.approx((1.0, 2.0))
+    assert r2 == pytest.approx(1.0)
+
+
+def test_el_ajuste_de_una_sola_x_no_tiene_pendiente() -> None:
+    _, b, r2 = ajuste_lineal([3.0, 3.0], [1.0, 2.0])
+
+    assert b == 0.0
+    assert r2 is None
+
+
+def test_el_escalado_compara_contra_otras_personas_y_cubre_todos_los_tamanos() -> (
+    None
+):
+    muestras = synthetic_dynamic_samples(("J", "K", "Q"), signers=3, repetitions=3)
+    config = Config.model_validate(
+        {
+            "dtw": {"templates_per_signer": 1},
+            "latency": {
+                "scaling_sizes": [1, 4],
+                "scaling_queries": 3,
+                "scaling_repeats": 1,
+            },
+        }
+    )
+    tic = itertools.count(0.0, 0.001)
+
+    escalado = medir_escalado(muestras, config, reloj=lambda: next(tic))
+
+    assert escalado is not None
+    assert escalado.consultas == 3
+    # Plantillas de las otras dos personas: 3 letras × 2 personas × 1 medoide.
+    assert escalado.actuales == 6
+    # Todas las muestras de las otras dos personas: 3 × 2 × 3.
+    assert escalado.todas == 18
+    assert {p.plantillas for p in escalado.puntos} == {1, 4, 6, 18}
+    assert escalado.extraccion_ms.n == len(muestras)
+    assert "Ajuste:" in "\n".join(render_escalado(escalado, ["p50", "p90"]))
+
+
+def test_sin_muestras_no_hay_escalado() -> None:
+    assert medir_escalado((), Config(), reloj=lambda: 0.0) is None
