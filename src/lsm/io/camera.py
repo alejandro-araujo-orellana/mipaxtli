@@ -19,6 +19,7 @@ sabe por qué.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +56,11 @@ class CameraFrame:
     #: Cuadros repetidos que la cámara entregó justo antes de éste y se
     #: descartaron (`Camera.drop_duplicates`). Cero si no se descarta nada.
     skipped_duplicates: int = 0
+    #: Marca de tiempo del driver (`CAP_PROP_POS_MSEC`) del cuadro entregado, en
+    #: ms de su propio reloj, o `None` si el driver no la da (0, negativa o no
+    #: numérica). Con ella se mide la edad del cuadro (ADR 0036); su origen no
+    #: es el de `perf_counter`, así que solo valen las diferencias.
+    driver_timestamp_ms: float | None = None
 
 
 class CameraError(RuntimeError):
@@ -222,6 +228,19 @@ class Camera:
             auto_exposure=float(self._capture.get(cv2.CAP_PROP_AUTO_EXPOSURE)),
         )
 
+    def reported_buffer_size(self) -> float | None:
+        """`CAP_PROP_BUFFERSIZE` leído de vuelta, o `None` si el driver no lo dice.
+
+        MSMF suele no informarlo. Se anota en el reporte de latencia tal cual:
+        el búfer efectivo se mide aparte, con la edad de los cuadros.
+        """
+        if self._capture is None:
+            raise CameraError("la cámara no está abierta: llama a open() primero")
+        import cv2
+
+        valor = float(self._capture.get(cv2.CAP_PROP_BUFFERSIZE))
+        return valor if math.isfinite(valor) and valor > 0.0 else None
+
     def read(self) -> CameraFrame:
         """Lee el siguiente cuadro **nuevo**.
 
@@ -267,6 +286,7 @@ class Camera:
                 continue
             break
 
+        marca = float(self._capture.get(cv2.CAP_PROP_POS_MSEC))
         self._last_thumbnail = thumbnail
         rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         return CameraFrame(
@@ -279,6 +299,7 @@ class Camera:
             mean_luminance=float(gray.mean()) / 255.0,
             thumbnail=thumbnail,
             skipped_duplicates=saltados,
+            driver_timestamp_ms=marca if math.isfinite(marca) and marca > 0.0 else None,
         )
 
     def backend_name(self) -> str:

@@ -17,22 +17,43 @@ from lsm.tracking_diagnostics import render_probes, summarize_probe
 
 
 class _CapturaFalsa:
-    """Devuelve una lista de imágenes en orden, como `cv2.VideoCapture.read`."""
+    """Devuelve una lista de imágenes en orden, como `cv2.VideoCapture.read`.
 
-    def __init__(self, imagenes: list[Any]) -> None:
+    `get(CAP_PROP_POS_MSEC)` da la marca del driver del último cuadro leído:
+    `paso_ms` por lectura, o 0 si `paso_ms` es 0 (driver sin marca).
+    """
+
+    def __init__(
+        self, imagenes: list[Any], paso_ms: float = 0.0, bufer: float = 0.0
+    ) -> None:
         self.imagenes = imagenes
+        self.paso_ms = paso_ms
+        self.bufer = bufer
+        self.marca = 0.0
 
     def read(self) -> tuple[bool, Any]:
+        self.marca += self.paso_ms
         return (True, self.imagenes.pop(0)) if self.imagenes else (False, None)
 
+    def get(self, prop: int) -> float:
+        import cv2
 
-def _camara(imagenes: list[Any], **opciones: Any) -> Any:
+        if prop == cv2.CAP_PROP_POS_MSEC:
+            return self.marca
+        if prop == cv2.CAP_PROP_BUFFERSIZE:
+            return self.bufer
+        return 0.0
+
+
+def _camara(
+    imagenes: list[Any], *, paso_ms: float = 0.0, bufer: float = 0.0, **opciones: Any
+) -> Any:
     from lsm.io.camera import Camera
 
     base: dict[str, Any] = {"thumbnail_px": 8, "drop_duplicates": True}
     base.update(opciones)
     camara = Camera(index=0, width=64, height=48, fps=30, **base)
-    camara._capture = _CapturaFalsa(imagenes)
+    camara._capture = _CapturaFalsa(imagenes, paso_ms=paso_ms, bufer=bufer)
     return camara
 
 
@@ -117,3 +138,34 @@ def test_el_reporte_del_sondeo_ordena_de_mejor_a_peor() -> None:
     texto = render_probes([lento, rapido], {"cámara": 0})
 
     assert texto.index("rápida") < texto.index("lenta")
+
+
+def test_cada_cuadro_lleva_la_marca_del_driver() -> None:
+    pytest.importorskip("cv2")
+    camara = _camara([_imagen(10), _imagen(200)], paso_ms=33.0)
+
+    assert camara.read().driver_timestamp_ms == 33.0
+    assert camara.read().driver_timestamp_ms == 66.0
+
+
+def test_un_driver_sin_marca_no_inventa_una() -> None:
+    pytest.importorskip("cv2")
+    camara = _camara([_imagen(10)], paso_ms=0.0)
+
+    assert camara.read().driver_timestamp_ms is None
+
+
+def test_la_marca_es_la_del_cuadro_entregado_y_no_la_del_repetido() -> None:
+    pytest.importorskip("cv2")
+    a, b = _imagen(10), _imagen(200)
+    camara = _camara([a, a.copy(), a.copy(), b], paso_ms=10.0)
+
+    camara.read()
+    assert camara.read().driver_timestamp_ms == 40.0
+
+
+def test_el_bufer_reportado_es_none_si_el_driver_no_lo_dice() -> None:
+    pytest.importorskip("cv2")
+
+    assert _camara([], bufer=0.0).reported_buffer_size() is None
+    assert _camara([], bufer=4.0).reported_buffer_size() == 4.0

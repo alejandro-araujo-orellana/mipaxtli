@@ -136,6 +136,27 @@ def git_commit(repo: Path) -> str | None:
     return salida.stdout.strip() or None
 
 
+def git_dirty(repo: Path) -> bool | None:
+    """Si el árbol tiene cambios sin confirmar en archivos versionados.
+
+    `None` si no hay repositorio ni `git`. Un reporte medido con cambios sin
+    confirmar no se reproduce desde su commit, y tiene que decirlo.
+    """
+    try:
+        salida = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if salida.returncode != 0:
+        return None
+    return bool(salida.stdout.strip())
+
+
 def _fingerprint_of_files(paths: list[Path], root: Path) -> str:
     """Huella de un dataset en disco: ruta relativa y hash de cada archivo.
 
