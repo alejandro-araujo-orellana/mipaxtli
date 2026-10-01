@@ -52,8 +52,10 @@ Ambas necesitarían una referencia externa (cámara de alta velocidad).
 | └ `maquina` | **residuo**: `segmentacion` menos las cinco anteriores. Incluye el consumo de eventos de la demo y así se rotula | no |
 
 Las etapas `dibujo` y `presentacion` sustituyen, en esta sesión, a la `preview`
-de siempre. `Stage` gana las etapas nuevas sin cambiar las cuatro de la demo
-normal (`--medir-fps` y el HUD siguen igual).
+de siempre. `Stage` y `Cronometro` **no cambian** (`Cronometro.cerrar` exige
+todas las etapas de `Stage`, y la demo normal no tiene `registro`): la sesión de
+latencia guarda marcas absolutas por cuadro (`latency.CuadroMedido`) y las
+duraciones se derivan restándolas, así que suman el bucle exacto.
 
 **La sonda** (`telemetry.Sonda`): reloj inyectado, igual que `Cronometro`.
 Acumula milisegundos por `SubStage` dentro de un cuadro y se vacía al cerrarlo.
@@ -116,8 +118,12 @@ letra un cuadro después. A + B + C + D = total, exacto.
 |---|---|---|---|
 | A | Edad del cuadro de fin | exceso de edad de `f` (§2.2); 0 si no medible, y se dice | espera (cola) |
 | B | Espera por diseño | `recibido_e − recibido_f`, atribuida cuadro a cuadro (§3.3) | espera |
-| C | Cómputo de la emisión | `deteccion_e + registro_e + segmentacion_e`, con sus sub-etapas | cómputo |
+| C | Cómputo de la emisión | de `recibido_e` al fin de `segmentacion_e`: `deteccion + registro + dibujo + presentacion + segmentacion` (con sus sub-etapas). El bucle dibuja el cuadro **antes** de cederlo a la segmentación, así que el preview de `e` también está en el camino crítico | cómputo |
 | D | Hasta la pantalla | `camara + deteccion + registro + dibujo + presentacion` de `e + 1` | mixto, desglosado |
+
+`e` es el cuadro del bucle en que se **consumió** la emisión. Si la máquina
+sostuvo un hueco y la emitió con un índice anterior, el tramo entre ese índice
+y el cuadro en que se vio es la causa `hueco_sostenido` de B.
 
 ### 3.3 Atribución de B
 
