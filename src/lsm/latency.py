@@ -438,18 +438,20 @@ def desglosar(
             sin_letra.append((rep.prompt, rep.repeticion))
             continue
         dinamica = emision.origen == WindowOrigin.DYNAMIC.value
+        # `fin` es el fin de la seña; `estable`, el cuadro del `WindowStable`
+        # (solo en estáticas: hasta él, la espera es la estabilidad).
         fin: int | None
-        llegada: int | None
+        estable: int | None
         if dinamica:
             fin = _fin_dinamica(eventos, emision, velocidades, rep.inicio, config)
-            llegada = fin
+            estable = fin
         else:
-            estable = _fin_estatica(eventos, emision)
-            fin, llegada = estable if estable is not None else (None, None)
+            episodio = _fin_estatica(eventos, emision)
+            fin, estable = episodio if episodio is not None else (None, None)
         j = emision.visto_en
         if (
             fin is None
-            or llegada is None
+            or estable is None
             or j + 1 >= len(cuadros)
             or cuadros[j].segmentacion_fin_ms is None
         ):
@@ -458,7 +460,7 @@ def desglosar(
         causas = (
             dict.fromkeys(range(fin + 1, emision.cuadro + 1), Causa.REPOSO_DE_CIERRE)
             if dinamica
-            else _causas_estaticas(eventos, fin, llegada, emision.cuadro, umbrales)
+            else _causas_estaticas(eventos, fin, estable, emision.cuadro, umbrales)
         )
         muestras.append(
             _muestra(
@@ -503,13 +505,19 @@ def _fin_estatica(
 
     El último `WindowStable` antes de la emisión. Si entre los dos la máquina
     salió de STABLE, el episodio se rompió y no hay llegada que atribuir.
+
+    La llegada es el cuadro **anterior** a la ventana: `_stable_window` toma
+    `stable_run` cuadros y deja fuera el más viejo de los pares estables, que
+    es el cuadro al que la mano llegó. Así la estabilidad dura los
+    `stable_frames` de su nominal, como el reposo de cierre de una dinámica se
+    cuenta desde su último cuadro en movimiento.
     """
     posicion = list(eventos).index(emision)
     for e in reversed(eventos[:posicion]):
         if e.tipo is TipoEvento.STATE_CHANGED and e.anterior == "STABLE":
             return None
         if e.tipo is TipoEvento.WINDOW_STABLE:
-            return e.cuadro - e.largo_ventana + 1, e.cuadro
+            return e.cuadro - e.largo_ventana, e.cuadro
     return None
 
 

@@ -105,7 +105,11 @@ reclasifica en cada cuadro mientras acumula).
   `motion_confirm_low_ms` y B saldría ~0.
 - **Estática:** el cuadro en que la mano llegó a la pose: el índice del último
   `WindowStable` del episodio (sin `STABLE → TRACKING` de por medio) menos el
-  largo de su ventana, más uno. No el largo de la ventana emitida, que se recorta
+  largo de su ventana. Es el cuadro **anterior** a la ventana: `_stable_window`
+  deja fuera el más viejo de los pares estables, que es la llegada; así la
+  estabilidad dura los `stable_frames` de su nominal. (Corregido tras la
+  revisión final: la primera versión sumaba uno y la estabilidad salía un
+  cuadro más corta que su nominal.) No el largo de la ventana emitida, que se recorta
   en `T_max` y con rechazos de por medio daría una llegada falsa.
 
 ### 3.2 Los cuatro sumandos

@@ -350,12 +350,14 @@ def test_b_de_una_estatica_se_reparte_entre_estabilidad_acumulacion_y_cooldown()
 
     (muestra,) = desglosar(cuadros, eventos, [], SIN_EDAD, config, FPS).muestras
 
-    assert muestra.fin == 8  # WindowStable 10, ventana de 3: llegó en el 8
+    # WindowStable 10 con ventana de 3 (8, 9, 10): la mano llegó en el 7, el
+    # cuadro anterior a la ventana (`_stable_window` lo deja fuera).
+    assert muestra.fin == 7
     assert not muestra.dinamica
-    assert muestra.b_ms == pytest.approx(8 * 40.0)
+    assert muestra.b_ms == pytest.approx(9 * 40.0)
     assert muestra.b_por_causa == pytest.approx(
         {
-            Causa.ESTABILIDAD.value: 80.0,  # cuadros 9 y 10
+            Causa.ESTABILIDAD.value: 120.0,  # cuadros 8, 9 y 10
             Causa.ACUMULACION.value: 80.0,  # 11 y 12
             Causa.COOLDOWN_RECHAZO.value: 160.0,  # 13, 14, 15 y el 16 que lo sigue
         }
@@ -389,13 +391,27 @@ def test_un_hueco_sostenido_alarga_b_hasta_el_cuadro_en_que_se_vio() -> None:
 
     assert muestra.visto_en == 12
     assert muestra.b_por_causa[Causa.HUECO_SOSTENIDO.value] == pytest.approx(80.0)
-    assert muestra.b_ms == pytest.approx((12 - 9) * 40.0)
+    assert muestra.b_ms == pytest.approx((12 - 8) * 40.0)
+
+
+def test_la_estabilidad_de_una_estatica_dura_lo_que_dice_stable_ms() -> None:
+    """La revisión final: con la llegada dentro de la ventana, la estabilidad
+    medía un cuadro menos que su nominal y B estática salía corta."""
+    config = _config()
+    cuadros = [cuadro(i, paso=40.0) for i in range(20)]
+    estables = frames_from_ms(config.segmentation.stable_ms, FPS)
+
+    (muestra,) = desglosar(
+        cuadros, _emision_estatica(10, 10), [], SIN_EDAD, config, FPS
+    ).muestras
+
+    assert muestra.b_cuadros_por_causa == {Causa.ESTABILIDAD.value: estables}
 
 
 def test_a_mas_b_mas_c_mas_d_es_el_total_exacto() -> None:
     config = _config()
     cuadros = [cuadro(i, paso=40.0) for i in range(20)]
-    edad = EdadCuadros((5.0,), (0,), 40.0, None, True, {9: 5.0})
+    edad = EdadCuadros((5.0,), (0,), 40.0, None, True, {8: 5.0})
     llamadas = [
         LlamadaClasificacion(visto_en=10, origen="STABLE", ms=0.4, plantillas=0)
     ]
@@ -409,7 +425,7 @@ def test_a_mas_b_mas_c_mas_d_es_el_total_exacto() -> None:
     assert m.a_ms == 5.0
     assert m.a_medida
     assert m.total_ms == pytest.approx(
-        cuadros[11].presentacion_fin_ms - cuadros[9].recibido_ms + 5.0
+        cuadros[11].presentacion_fin_ms - cuadros[8].recibido_ms + 5.0
     )
     assert m.c_ms == pytest.approx(fin_seg - cuadros[10].recibido_ms)
     assert m.d_ms == pytest.approx(
