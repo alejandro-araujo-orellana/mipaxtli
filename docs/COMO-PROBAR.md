@@ -694,6 +694,44 @@ defecto) la cámara ya no entrega a MediaPipe los cuadros que repiten al anterio
 la tasa que ven la demo y la captura es la de cuadros nuevos. El sondeo los mide
 sin descartar, porque lo que quiere es contarlos.
 
+### 6.4 Desglose de la latencia percibida 📷
+
+Para un trabajo de investigación: cuánto tarda cada letra desde que la mano
+termina la seña hasta que aparece en pantalla, por etapa, separando cómputo de
+espera por diseño (ADR 0036). Sesión guiada como `diagnosticar`: **ESPACIO**
+cuando la letra salió (o no va a salir), **BACKSPACE** para rehacer la
+repetición anterior, **q** para terminar antes.
+
+```powershell
+& $HOME\lsm-win\Scripts\python.exe -m lsm.cli.demo latencia --mano derecha --salida docs/latencia-desglose.md
+```
+
+Por defecto pide `latency.letters` (seis dinámicas con plantilla y seis
+estáticas) `latency.repetitions` veces. Al terminar corre el benchmark del DTW
+sobre `data/raw` (`--sin-escalado` lo salta; `--raiz` cambia el dataset).
+Escribe el reporte en `--salida` (por defecto
+`data/diagnostico/latencia-<fecha>.md`) y los datos crudos en
+`data/diagnostico/latencia-<fecha>/` (`cuadros.jsonl`, `eventos.jsonl`,
+`llamadas.jsonl`; `--crudos` cambia la carpeta).
+
+Cómo leerlo:
+
+| Componente | Qué es |
+|---|---|
+| A | Edad del cuadro de fin: exceso sobre el cuadro más fresco (cola en el búfer). La base del sensor no se mide. |
+| B | Espera por diseño, por causa: estabilidad, acumulación, cooldown de rechazo, cerrojo, reposo de cierre, hueco sostenido. |
+| C | Cómputo del cuadro que emite: detección, registro, preview (se dibuja antes de segmentar) y segmentación con sus subetapas. |
+| D | El cuadro siguiente hasta `imshow`: la letra aparece un cuadro después. |
+
+**Si el reporte empieza con un AVISO sobre B de dinámicas, no cites los
+números**: B debería quedar cerca de `motion_confirm_low_ms` más el retraso de
+la ventana de cierre, y si no, el fin de seña o el cierre no miden lo que se
+cree.
+
+`proc` en el HUD está en **fps**, no en ms: `proc 39.7` son ~25 ms de
+procesamiento por cuadro. La sección 5 del reporte dice si aun así se
+acumulan cuadros en el búfer.
+
 ---
 
 ## 7. Texto a señas 🖼️

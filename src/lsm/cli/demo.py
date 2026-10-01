@@ -673,6 +673,51 @@ def _build_parser() -> argparse.ArgumentParser:
             "como referencia"
         ),
     )
+    medicion = subcomandos.add_parser(
+        "latencia",
+        help=(
+            "sesión guiada que mide el desglose de la latencia percibida "
+            "(fin de seña → letra) y escribe el reporte"
+        ),
+    )
+    medicion.add_argument(
+        "--letras",
+        default=None,
+        help="letras separadas por comas (por defecto: latency.letters)",
+    )
+    medicion.add_argument(
+        "--repeticiones",
+        type=int,
+        default=None,
+        help="repeticiones por letra (por defecto: latency.repetitions)",
+    )
+    medicion.add_argument(
+        "--salida",
+        type=Path,
+        default=None,
+        help="el reporte (por defecto: data/diagnostico/latencia-<fecha>.md)",
+    )
+    medicion.add_argument(
+        "--crudos",
+        type=Path,
+        default=DEFAULT_DIAGNOSTIC_DIR,
+        help="dónde escribir los datos crudos (carpeta latencia-<fecha>/)",
+    )
+    medicion.add_argument(
+        "--sin-escalado",
+        action="store_true",
+        dest="sin_escalado",
+        help="no correr el benchmark del DTW al final",
+    )
+    medicion.add_argument(
+        "--raiz",
+        type=Path,
+        default=Path("data/raw"),
+        help="dataset para el benchmark del DTW",
+    )
+    medicion.add_argument(
+        "--mano", choices=sorted(MANOS), default=argparse.SUPPRESS, help=AYUDA_MANO
+    )
     # También aquí, para que `diagnosticar --mano derecha` funcione además de
     # `--mano derecha diagnosticar`. SUPPRESS: si no se da, no pisa el de arriba.
     guiado.add_argument(
@@ -754,6 +799,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if getattr(args, "comando", None) == "medir-camara":
         return _medir_camara(config, args)
+    if getattr(args, "comando", None) == "latencia":
+        from lsm.cli import latencia
+
+        return latencia.correr(config, args)
     diagnostico = _diagnostico_pedido(args, config)
     if isinstance(diagnostico, str):
         print(diagnostico)
@@ -1091,6 +1140,75 @@ def _cerrar_cuadro(
     return restante > 0.0
 
 
+def calentar(
+    camera: Camera,
+    detector: HandDetector,
+    sesion: Sesion,
+    config: Config,
+    ventana: str,
+) -> float:
+    """Mide la tasa ANTES de arrancar la máquina de estados.
+
+    Los umbrales de `config.segmentation` están en milisegundos y hay que
+    convertirlos a cuadros antes del primer frame, así que la tasa tiene que
+    conocerse antes de que la máquina exista. De ahí este par de segundos de
+    calentamiento, que además son los que la cámara suele tardar en estabilizar
+    exposición y enfoque: medir el primer cuadro de todos daría un número peor
+    que el de la sesión real.
+
+    Mide el bucle **sin la segmentación**, que todavía no corre. En la máquina
+    de referencia esa etapa es el 3% del ciclo (1.7 ms de 53.5), así que la tasa
+    sale ligeramente optimista y por tanto los umbrales, ligeramente largos. Es
+    el lado seguro del error.
+
+    La comparten la demo y `lsm-demo latencia`: las dos tienen que congelar la
+    tasa igual. OpenCV y el preview se importan aquí dentro, como en el resto
+    del bucle en vivo.
+    """
+    import cv2
+
+    from lsm.io.preview import draw_demo_hud, draw_landmarks
+
+    # Los primeros cuadros de una webcam llegan lentos mientras ajusta
+    # exposición y enfoque: en el ADR 0017 la tasa congelada al arrancar fue
+    # 18.4 fps y la sesión corrió a 29.5, así que todos los umbrales en
+    # milisegundos duraron ~1.6 veces menos. Se descartan antes de medir. Con
+    # `capture.drop_duplicate_frames` lo que se mide es la tasa de cuadros
+    # **nuevos**, que es la que ve la máquina de estados.
+    for _ in range(config.telemetry.warmup_discard_frames):
+        camera.read()
+        cv2.waitKey(1)
+    medicion = Medicion()
+    crono = Cronometro(reloj=time.perf_counter)
+    cuadros = config.telemetry.fps_window_frames
+    for numero in range(cuadros):
+        crono.iniciar()
+        frame = camera.read()
+        crono.marcar(Stage.CAMARA)
+        slot = detector.detect(frame.rgb)
+        crono.marcar(Stage.DETECCION)
+
+        imagen = frame.bgr
+        if config.capture.preview_mirror:
+            imagen = cv2.flip(imagen, 1)
+        if not isinstance(slot, InvalidFrame):
+            draw_landmarks(imagen, slot, mirrored=config.capture.preview_mirror)
+        sesion.mensaje = f"midiendo la tasa: {numero + 1}/{cuadros}"
+        draw_demo_hud(imagen, sesion.hud())
+        cv2.imshow(ventana, imagen)
+        cv2.waitKey(1)
+        crono.marcar(Stage.PREVIEW)
+        # Sin segmentación que medir: la máquina de estados todavía no existe,
+        # y su etapa se cierra en cero para que el ciclo siga siendo la suma de
+        # las cuatro.
+        crono.marcar(Stage.SEGMENTACION)
+        timing = crono.cerrar()
+        medicion.agregar(timing)
+        sesion.registrar(timing)
+
+    return medicion.fps_entrega or float(config.capture.camera_fps)
+
+
 def _sesion_en_vivo(
     config: Config,
     registro: ClassifierRegistry,
@@ -1224,60 +1342,6 @@ def _sesion_en_vivo(
                 crono.marcar(Stage.PREVIEW)
                 yield slot
 
-        def calentar(camera: Camera, detector: HandDetector) -> float:
-            """Mide la tasa ANTES de arrancar la máquina de estados.
-
-            Los umbrales de `config.segmentation` están en milisegundos y hay que
-            convertirlos a cuadros antes del primer frame, así que la tasa tiene
-            que conocerse antes de que la máquina exista. De ahí este par de
-            segundos de calentamiento, que además son los que la cámara suele
-            tardar en estabilizar exposición y enfoque: medir el primer cuadro de
-            todos daría un número peor que el de la sesión real.
-
-            Mide el bucle **sin la segmentación**, que todavía no corre. En la
-            máquina de referencia esa etapa es el 3% del ciclo (1.7 ms de 53.5),
-            así que la tasa sale ligeramente optimista y por tanto los umbrales,
-            ligeramente largos. Es el lado seguro del error.
-            """
-            # Los primeros cuadros de una webcam llegan lentos mientras ajusta
-            # exposición y enfoque: en el ADR 0017 la tasa congelada al arrancar
-            # fue 18.4 fps y la sesión corrió a 29.5, así que todos los umbrales
-            # en milisegundos duraron ~1.6 veces menos. Se descartan antes de
-            # medir. Con `capture.drop_duplicate_frames` lo que se mide es la
-            # tasa de cuadros **nuevos**, que es la que ve la máquina de estados.
-            for _ in range(config.telemetry.warmup_discard_frames):
-                camera.read()
-                cv2.waitKey(1)
-            medicion = Medicion()
-            crono = Cronometro(reloj=time.perf_counter)
-            cuadros = config.telemetry.fps_window_frames
-            for numero in range(cuadros):
-                crono.iniciar()
-                frame = camera.read()
-                crono.marcar(Stage.CAMARA)
-                slot = detector.detect(frame.rgb)
-                crono.marcar(Stage.DETECCION)
-
-                imagen = frame.bgr
-                if config.capture.preview_mirror:
-                    imagen = cv2.flip(imagen, 1)
-                if not isinstance(slot, InvalidFrame):
-                    draw_landmarks(imagen, slot, mirrored=config.capture.preview_mirror)
-                sesion.mensaje = f"midiendo la tasa: {numero + 1}/{cuadros}"
-                draw_demo_hud(imagen, sesion.hud())
-                cv2.imshow(ventana, imagen)
-                cv2.waitKey(1)
-                crono.marcar(Stage.PREVIEW)
-                # Sin segmentación que medir: la máquina de estados todavía no
-                # existe, y su etapa se cierra en cero para que el ciclo siga
-                # siendo la suma de las cuatro.
-                crono.marcar(Stage.SEGMENTACION)
-                timing = crono.cerrar()
-                medicion.agregar(timing)
-                sesion.registrar(timing)
-
-            return medicion.fps_entrega or float(config.capture.camera_fps)
-
         with (
             Camera.from_config(
                 config.capture,
@@ -1290,7 +1354,7 @@ def _sesion_en_vivo(
             build_detector(config, declared_hand=mano) as detector,
         ):
             try:
-                sesion.fps = calentar(camera, detector)
+                sesion.fps = calentar(camera, detector, sesion, config, ventana)
                 vigia = HandMismatchWatcher(
                     config=config, declared=mano, fps=sesion.fps
                 )
