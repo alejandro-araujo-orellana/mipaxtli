@@ -77,7 +77,7 @@ Es el bloque que comparten los fixtures de los tests y las muestras del dataset:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "frames": [
     {
       "valid": true,
@@ -86,14 +86,24 @@ Es el bloque que comparten los fixtures de los tests y las muestras del dataset:
       "handedness": "RIGHT",
       "handedness_score": 0.98,
       "detection_score": 0.95,
-      "landmarks": [[0.51, 0.62, 0.0], "... 21 tripletas ..."]
+      "detected_handedness": "RIGHT",
+      "landmarks": [[0.51, 0.62, 0.0], "... 21 tripletas ..."],
+      "t_ms": 812344.0
     },
-    { "valid": false, "reason": "NO_HAND", "detail": "la mano salió del encuadre" }
+    { "valid": false, "reason": "NO_HAND", "detail": "la mano salió del encuadre",
+      "t_ms": 812378.0 }
   ]
 }
 ```
 
-Un archivo de otra `schema_version` se rechaza al cargar. Hay un ejemplo generado
+`t_ms` (fixture v2, muestra v5, ADR 0018) es la marca de tiempo que puso el
+detector: la misma que recibió MediaPipe, en milisegundos de un reloj monótono con
+origen arbitrario. La llevan todos los frames del flujo —huecos incluidos— o
+ninguno, y crece estrictamente; un archivo que lo incumple no se lee. Los archivos
+anteriores no la tienen y se leen sin ella: no se inventan marcas que no se
+midieron.
+
+Un archivo de una `schema_version` que no se sabe leer se rechaza al cargar. Hay un ejemplo generado
 por `make golden` en `tests/fixtures/sequences/ejemplo_trazo_j.json`.
 
 Que las dos cosas compartan la representación de un frame no es comodidad:
@@ -140,8 +150,12 @@ grabó**, y sirven para auditar el dataset sin volver a procesarlo:
 | `dispersion` | La σ del `feature-spec.md` §2 en el momento de aceptar. Decide en las estáticas. Se guarda también en las dinámicas, donde no decide: al leer la primera matriz de confusión permite preguntar si las muestras peores eran las más temblorosas, y esa pregunta no se puede hacer si el número no se guardó. |
 | `arc_length` | Longitud de arco de la trayectoria τ (§3.1), en unidades de mano. El espejo del anterior: decide en las dinámicas y se guarda sin decidir en las estáticas. |
 | `handedness_swapped` | Valor **efectivo** de `hands.mediapipe_reports_mirrored_handedness` al grabar. Ver abajo. |
-| `handedness_convention` | Qué mano nombra `handedness`: `SIGNER` (la anatómica de quien firma) o `IMAGE` (la de la imagen espejada). Es la promesa semántica; `handedness_swapped` es cómo se llegó a ella. |
+| `handedness_source` | Esquema v3 (ADR 0017): `DECLARED` si `handedness` es la mano declarada con `--mano`; `DETECTED` en las muestras v2, donde es la etiqueta de MediaPipe, constante en toda la muestra. Desde la v3 `handedness` es la mano **declarada** y cada frame guarda aparte lo que dijo el detector en `detected_handedness`. |
+| `handedness_convention` | Legado de la v2. Qué mano nombra `handedness`: `SIGNER` (la anatómica de quien firma) o `IMAGE` (la de la imagen espejada). Es la promesa semántica; `handedness_swapped` es cómo se llegó a ella. |
 | `video` | Nombre del archivo de video hermano, o `null`. **Nunca se rellena sin consentimiento registrado.** |
+| `stroke_frames` | Esquema v4 (Bloque 4, ADR 0023). En una dinámica grabada desde el Bloque 4, cuántos frames del principio de `frames` son el **trazo** que la máquina de estados entregó; los siguientes son el reposo que lo cerró. Se entrena solo el trazo; el reposo se guarda para que reproducir la muestra cierre el trazo sin fabricar nada. `null` en las estáticas y en las dinámicas anteriores. |
+| `feature_spec_version` | Esquema v4. Con qué `FEATURE_SPEC_VERSION` se calcularon `dispersion` y `arc_length`. `null` en las anteriores. `lsm-capture verificar` solo compara la σ cuando coincide con la actual. |
+| `preprocessing` | Esquema v5. La plausibilidad, el relleno de huecos y el One Euro (§0.3, §0.4, §4) con que se calcularon `dispersion` y `arc_length` (`lsm.preprocessing.preprocessing_record`). Cambiarlos dentro de una misma versión del contrato cambia la σ: `verificar` solo la compara si coincide con el de ahora. |
 
 `video: null` se escribe explícitamente y no se omite: una clave que falta se
 confunde con un archivo truncado.
@@ -166,6 +180,63 @@ vectors no cubren esto**: reciben la lateralidad ya resuelta como entrada, así 
 el test de paridad pasaría en verde con la app web reconociendo cada seña al revés.
 Ver `docs/adr/0007-cierre-de-captura.md`.
 
+#### El manifiesto de truncadas
+
+`data/raw/truncadas.json` (Bloque 4) lista las dinámicas anteriores al Bloque 4
+que acaban con la mano todavía en movimiento, con la velocidad final medida y el
+criterio. No es una muestra —vive en la raíz, fuera de
+`<firmante>/<sesion>/<letra>/`— y no modifica ninguna: `load_corpus` deja fuera
+las listadas y lo anota en la procedencia (`excluded_truncated`). Lo escribe
+`lsm-capture marcar-truncadas`.
+
+#### Letras grabadas antes de su definición final
+
+`config.corpus.exclude_before` (letra → instante con zona horaria) deja fuera,
+al cargar el corpus, las muestras de esa letra con `timestamp` anterior. Es para
+cuando cambia cómo se ejecuta una letra: lo grabado con la definición vieja es
+otra seña con la misma etiqueta. Por hora y no por fecha, porque una definición
+puede cambiar a media mañana. No borra nada, y la procedencia del corpus lo cuenta
+en `excluded_by_date` y, por letra y firmante, en `excluded_by_date_detail`. Hoy:
+**X antes del 2026-09-29 a las 11:35 (−06:00)**, que son todas las X grabadas.
+
+#### Los intentos dinámicos rechazados
+
+`data/raw/<firmante>/<sesión>/<LETRA>/rechazados/003.json` (Paso 0, ADR 0024).
+Cuando `lsm-capture grabar` rechaza una dinámica —tope de `dynamic_max_ms`, trazo
+cortado por un hueco largo, exceso de relleno, trazo demasiado largo o corto—
+guarda **todo** lo que la cámara entregó desde que ESPACIO armó la grabación, con
+el motivo. No es una muestra y tiene su propio esquema:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "REJECTED_ATTEMPT",
+  "capture_spec_version": 2,
+  "segmentation_spec_version": 7,
+  "label": "X", "signer_id": "s03", "session_id": "2026-09-29-dinamicas",
+  "timestamp": "…", "handedness": "RIGHT",
+  "light_level": "INDOOR", "light_direction": "FRONTAL", "distance": "MEDIUM",
+  "mean_luminance": 0.31,
+  "rejection": "STROKE_INTERRUPTED",
+  "fps": 28.7,
+  "segmentation": { "... la sección segmentation de config.yaml al rechazar ..." },
+  "frames": ["... el flujo entero, huecos incluidos ..."]
+}
+```
+
+- **El entrenamiento no los ve.** Viven un nivel por debajo de las muestras, así
+  que `iter_sample_paths` —y con él `load_corpus`, `lsm-train`, `lsm-eval`— no los
+  alcanza, y `read_sample` rechaza su esquema. El contador del preview tampoco los
+  cuenta.
+- **`fps`** es la tasa con la que la máquina de estados convirtió sus umbrales al
+  delimitar. Re-segmentar con otra daría otros cortes.
+- **Para qué**: `lsm-capture rechazados` los vuelve a pasar por la captura
+  (`lsm.capture.resegment_attempt`, la misma máquina y la misma evaluación) con la
+  configuración de hoy y dice cuántos darían un trazo aceptable. Cuando la tubería
+  tolere más, se recuperan sin regrabar.
+- Un intento en el que el detector no vio ninguna mano no se escribe: no hay nada
+  que reprocesar.
+
 ### Disposición en `data/raw/`
 
 ```
@@ -179,7 +250,9 @@ data/raw/
         └── <LABEL>/
             ├── 001.json          # una muestra
             ├── 001.mp4           # video hermano, SOLO con consentimiento
-            └── 002.json
+            ├── 002.json
+            └── rechazados/       # intentos dinámicos rechazados; NO son muestras
+                └── 001.json
 ```
 
 `pruebas/` guarda lo que graba `lsm-capture grabar --sesion-prueba`: sesiones para

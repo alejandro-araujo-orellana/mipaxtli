@@ -26,12 +26,13 @@ especificación corrompería el vector sin que nada falle.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Protocol, TypeAlias, runtime_checkable
 
 from lsm.config import Config
+from lsm.timing import check_timestamps
 from lsm.types import (
     NUM_LANDMARKS,
     FrameSlot,
@@ -44,7 +45,13 @@ from lsm.types import (
 )
 
 #: Versión del formato de los fixtures de secuencias en disco.
-FIXTURE_SCHEMA_VERSION: Final = 1
+#:
+#: **v2** (ADR 0018): cada frame, válido o hueco, puede llevar "t_ms", la marca
+#: de tiempo del detector. La v1 se sigue leyendo, sin marcas.
+FIXTURE_SCHEMA_VERSION: Final = 2
+
+#: Versiones de fixture que se leen. Solo la actual se escribe.
+READABLE_FIXTURE_SCHEMAS: Final = frozenset({1, 2})
 
 #: Un frame de video crudo, tal como lo entrega `io/camera.py`. Se tipa laxo a
 #: propósito: el tipo real es un arreglo de OpenCV, y nombrarlo aquí metería
@@ -140,10 +147,12 @@ class MediaPipeHandDetector:
     modo VIDEO mantiene el rastreo entre cuadros a cambio de exigir timestamps
     monótonos, que este detector genera con un contador propio (`_elapsed_ms`).
 
-    Se usa un contador y no el reloj porque el reloj no es reproducible: pasar la
-    misma grabación dos veces por el detector daría timestamps distintos y, con
-    ellos, resultados distintos. El contador hace que dos ejecuciones sobre los
-    mismos cuadros sean la misma ejecución.
+    Hay dos fuentes de marcas, según `clock`. El **contador** es reproducible:
+    pasar la misma grabación dos veces da la misma ejecución. El **reloj real**
+    (`hands.real_timestamps`, lo que usan la demo y la captura) es lo que el
+    rastreador necesita en vivo: tras descartar los cuadros repetidos el
+    intervalo real es ~65 ms, y con el contador de 33 ms MediaPipe esperaba la
+    mitad del movimiento y perdía la mano en los trazos rápidos (ADR 0017).
 
     ### La lateralidad, y por qué el interruptor no se decide leyendo documentación
 
@@ -194,8 +203,20 @@ class MediaPipeHandDetector:
     #: Ver el bloque sobre lateralidad de la docstring de la clase. Medido, no
     #: deducido: con MediaPipe 1.0.1 no hay que invertir nada.
     swap_handedness: bool = False
+    #: La mano que declaró quien firma. Si está, es la `handedness` de cada frame
+    #: y la etiqueta de MediaPipe se guarda aparte en `detected_handedness`, solo
+    #: para diagnóstico (ADR 0017). `None` deja la etiqueta del detector: solo lo
+    #: usa `lsm-capture calibrar`, que no necesita canonizar nada.
+    declared_hand: Handedness | None = None
 
     _landmarker: Any = field(default=None, init=False, repr=False)
+    #: Reloj en segundos para las marcas de tiempo de MediaPipe. `None` usa el
+    #: contador nominal (`frame_interval_ms` por cuadro), reproducible. Con
+    #: `hands.real_timestamps` la demo y la captura pasan `time.monotonic`: tras
+    #: descartar los cuadros repetidos el intervalo real es ~65 ms, y con el
+    #: nominal de 33 ms el rastreador esperaba la mitad del movimiento y perdía
+    #: la mano en los trazos rápidos (ADR 0017, diagnóstico del 2026-09-27).
+    clock: Callable[[], float] | None = None
     _elapsed_ms: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -261,11 +282,16 @@ class MediaPipeHandDetector:
         import mediapipe as mp
 
         height, width = int(image.shape[0]), int(image.shape[1])
-        self._elapsed_ms += self.frame_interval_ms
+        self._elapsed_ms = self._next_timestamp()
         result = self._landmarker.detect_for_video(
             mp.Image(image_format=mp.ImageFormat.SRGB, data=image), self._elapsed_ms
         )
-        return self._to_slot(result, width=width, height=height)
+        # El cuadro lleva la misma marca que recibió MediaPipe: un solo reloj en
+        # toda la tubería (ADR 0018). Con `hands.real_timestamps` es el real.
+        return replace(
+            self._to_slot(result, width=width, height=height),
+            timestamp_ms=float(self._elapsed_ms),
+        )
 
     def _to_slot(self, result: Any, *, width: int, height: int) -> FrameSlot:
         """Traduce un `HandLandmarkerResult` al tipo del proyecto.
@@ -325,7 +351,8 @@ class MediaPipeHandDetector:
             ),
             width=width,
             height=height,
-            handedness=side,
+            handedness=self.declared_hand or side,
+            detected_handedness=side,
             # MediaPipe Tasks expone **un solo** número de confianza por mano: el
             # de la clasificación de lateralidad. La confianza de detección de la
             # palma se consume dentro del grafo, vía
@@ -336,6 +363,26 @@ class MediaPipeHandDetector:
             handedness_score=best_score,
             detection_score=best_score,
         )
+
+    def _next_timestamp(self) -> int:
+        """La marca del próximo cuadro: contador nominal o reloj real (`clock`).
+
+        Estrictamente creciente en los dos casos: el modo VIDEO de MediaPipe
+        rechaza una marca repetida o que retrocede.
+        """
+        if self.clock is None:
+            return self._elapsed_ms + self.frame_interval_ms
+        return max(self._elapsed_ms + 1, int(self.clock() * 1000.0))
+
+    @property
+    def timestamp_ms(self) -> int:
+        """La marca de tiempo que recibió MediaPipe en el último `detect`.
+
+        Nominal (`frame_interval_ms` por cuadro) o del reloj real, según `clock`.
+        El diagnóstico de tracking la registra junto al reloj de verdad para ver
+        cuánto difieren (`src/lsm/tracking_diagnostics.py`).
+        """
+        return self._elapsed_ms
 
     def close(self) -> None:
         """Libera el modelo. Idempotente: cerrar dos veces no es un error."""
@@ -351,7 +398,9 @@ class MediaPipeHandDetector:
         self.close()
 
 
-def build_detector(config: Config) -> HandDetector:
+def build_detector(
+    config: Config, declared_hand: Handedness | None = None
+) -> HandDetector:
     """El detector real, con todo lo que `config.yaml` dice sobre él.
 
     Vive aquí y no en un CLI porque los CLI que abren cámara son ya dos —captura
@@ -371,8 +420,17 @@ def build_detector(config: Config) -> HandDetector:
         min_hand_presence_confidence=config.hands.min_hand_presence_confidence,
         min_tracking_confidence=config.hands.min_tracking_confidence,
         frame_interval_ms=max(1, round(1000 / config.capture.camera_fps)),
+        clock=_reloj() if config.hands.real_timestamps else None,
         swap_handedness=config.hands.mediapipe_reports_mirrored_handedness,
+        declared_hand=declared_hand,
     )
+
+
+def _reloj() -> Callable[[], float]:
+    """`time.monotonic`, importado aquí: la frontera con el hardware es este módulo."""
+    import time
+
+    return time.monotonic
 
 
 def _flip(side: Handedness) -> Handedness:
@@ -456,10 +514,10 @@ def load_frame_stream(path: Path | str) -> FrameStream:
     """Lee un flujo de frames grabado. Rechaza formatos de otra versión."""
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
     version = payload.get("schema_version")
-    if version != FIXTURE_SCHEMA_VERSION:
+    if version not in READABLE_FIXTURE_SCHEMAS:
         msg = (
             f"{path}: schema_version {version} incompatible; "
-            f"este código lee la versión {FIXTURE_SCHEMA_VERSION}"
+            f"este código lee las versiones {sorted(READABLE_FIXTURE_SCHEMAS)}"
         )
         raise ValueError(msg)
     return frames_from_json(payload["frames"])
@@ -479,13 +537,33 @@ def frames_to_json(stream: FrameStream) -> list[dict[str, Any]]:
 
 
 def frames_from_json(entries: Any) -> FrameStream:
-    """Inverso de `frames_to_json`. Los huecos vuelven como huecos."""
-    return tuple(_slot_from_json(entry) for entry in entries)
+    """Inverso de `frames_to_json`. Los huecos vuelven como huecos.
+
+    Rechaza un flujo cuyas marcas de tiempo mezclen cuadros con y sin marca, o
+    no crezcan (`lsm.timing.check_timestamps`, ADR 0018).
+    """
+    flujo = tuple(_slot_from_json(entry) for entry in entries)
+    check_timestamps(flujo)
+    return flujo
 
 
 def _slot_to_json(slot: FrameSlot) -> dict[str, Any]:
     if isinstance(slot, InvalidFrame):
-        return {"valid": False, "reason": str(slot.reason), "detail": slot.detail}
+        hueco: dict[str, Any] = {
+            "valid": False,
+            "reason": str(slot.reason),
+            "detail": slot.detail,
+        }
+        if slot.timestamp_ms is not None:
+            hueco["t_ms"] = slot.timestamp_ms
+        return hueco
+    entrada = _raw_to_json(slot)
+    if slot.timestamp_ms is not None:
+        entrada["t_ms"] = slot.timestamp_ms
+    return entrada
+
+
+def _raw_to_json(slot: RawFrame) -> dict[str, Any]:
     return {
         "valid": True,
         "width": slot.width,
@@ -493,14 +571,22 @@ def _slot_to_json(slot: FrameSlot) -> dict[str, Any]:
         "handedness": str(slot.handedness),
         "handedness_score": slot.handedness_score,
         "detection_score": slot.detection_score,
+        "detected_handedness": (
+            str(slot.detected_handedness) if slot.detected_handedness else None
+        ),
         "landmarks": [[point.x, point.y, point.z] for point in slot.landmarks],
     }
 
 
 def _slot_from_json(entry: dict[str, Any]) -> FrameSlot:
+    # Sin "t_ms" —archivos anteriores a la marca de tiempo— el cuadro no la
+    # tiene: no se inventan marcas que no se midieron (ADR 0018).
+    marca = entry.get("t_ms")
     if not entry["valid"]:
         return InvalidFrame(
-            reason=InvalidReason(entry["reason"]), detail=entry.get("detail", "")
+            reason=InvalidReason(entry["reason"]),
+            detail=entry.get("detail", ""),
+            timestamp_ms=marca,
         )
     landmarks = entry["landmarks"]
     if len(landmarks) != NUM_LANDMARKS:
@@ -513,4 +599,17 @@ def _slot_from_json(entry: dict[str, Any]) -> FrameSlot:
         handedness=Handedness(entry["handedness"]),
         handedness_score=entry["handedness_score"],
         detection_score=entry["detection_score"],
+        # Los archivos anteriores a la mano declarada no traen la clave: en ellos
+        # `handedness` ES lo que dijo el detector. Si la clave está y vale null,
+        # es que no se supo, y así vuelve.
+        detected_handedness=(
+            Handedness(entry["handedness"])
+            if "detected_handedness" not in entry
+            else (
+                Handedness(entry["detected_handedness"])
+                if entry["detected_handedness"] is not None
+                else None
+            )
+        ),
+        timestamp_ms=marca,
     )

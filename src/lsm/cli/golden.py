@@ -8,13 +8,15 @@ reimplementación coincide dentro de `1e-6`.
 Se generan en Fase 0, mucho antes de que exista el código web, y a propósito: el
 momento de fijar el contrato es cuando todavía hay una sola implementación.
 
-El archivo tiene tres bloques:
+El archivo tiene cuatro bloques:
 
 - `cases` — el formato del §5.1: un frame de entrada y sus 42 componentes. Cubre
   la tabla de cobertura mínima obligatoria.
 - `sequence_cases` — lo que un frame suelto no puede cubrir: el canal de
   trayectoria (§3.1), el remuestreo a 24 (§3.2), la ponderación de `g_t` (§3.3),
   la dispersión σ (§2) y el comportamiento ante secuencias interrumpidas.
+- `gap_cases` — la reconstrucción de huecos del camino dinámico (Bloque 2,
+  `lsm.gaps`): el flujo de entrada, la política y el resultado, frame a frame.
 - `metadata` — versiones y parámetros con los que se generó todo lo anterior.
 
 Este módulo vive en `cli/` porque escribe en disco. La geometría que usa es la de
@@ -27,7 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -43,12 +45,17 @@ from lsm.features import (
     resample,
     split_valid_runs,
 )
+from lsm.gaps import GapPolicy, GapRejected, fill_gaps
 from lsm.io.hands import dump_frame_stream
+from lsm.one_euro import OneEuroParams, filter_sequence
+from lsm.plausibility import PlausibilityParams, filter_stream
+from lsm.preprocessing import preprocessing_record
 from lsm.segmentation import SEGMENTATION_SPEC_VERSION
 from lsm.synthetic import (
     arc_offsets,
     canonical_hand,
     collapsed_scale,
+    edge_on_palm,
     fist_hand,
     mirrored_x,
     moving_sequence,
@@ -299,18 +306,37 @@ def frame_cases() -> tuple[FrameCase, ...]:
         ),
         FrameCase(
             id="scale_just_below_minimum",
-            description=f"Escala justo por debajo de MIN_SCALE ({MIN_SCALE}).",
+            description=f"Tamaño de palma justo por debajo de MIN_SCALE ({MIN_SCALE}).",
             validates="Paso 4: el umbral es estricto, no aproximado.",
-            points_px=_with_middle_mcp_at(hand, MIN_SCALE * WIDE[0] * 0.5),
+            points_px=_with_palm_at(hand, MIN_SCALE * WIDE[0] * 0.5),
+        ),
+        FrameCase(
+            id="palm_edge_on",
+            description=(
+                "El nudillo del medio sobre la muñeca y el resto de la palma "
+                "intacto: la palma de canto, como en la X."
+            ),
+            validates=(
+                "Paso 5 (v3): con un solo frame y ninguno fiable, la secuencia se "
+                "rechaza por PALM_EDGE_ON. No es escala degenerada: el tamaño de "
+                "palma sigue siendo el de la mano."
+            ),
+            points_px=edge_on_palm(hand),
         ),
     )
 
 
 def _with_middle_mcp_at(points: Points3, offset_px: float) -> Points3:
-    """Coloca p_9 a `offset_px` de la muñeca, para probar el umbral de escala."""
+    """Coloca p_9 a `offset_px` de la muñeca: la palma de canto."""
+    return edge_on_palm(points, offset_px)
+
+
+def _with_palm_at(points: Points3, offset_px: float) -> Points3:
+    """Los cuatro nudillos a `offset_px` de la muñeca: el tamaño de palma es ése."""
     mutated = list(points)
     wrist = points[0]
-    mutated[9] = (wrist[0] + offset_px, wrist[1], points[9][2])
+    for knuckle in (5, 9, 13, 17):
+        mutated[knuckle] = (wrist[0] + offset_px, wrist[1], points[knuckle][2])
     return tuple(mutated)
 
 
@@ -367,6 +393,49 @@ def sequence_cases() -> tuple[SequenceCase, ...]:
             ).frames,
         ),
         SequenceCase(
+            id="velocity_foreshortened_palm",
+            description=(
+                "La mano desplazándose de frente un cuadro y después con el "
+                "nudillo del medio casi sobre la muñeca: la palma de canto."
+            ),
+            validates=(
+                "§6.1 (SEGMENTATION_SPEC_VERSION 6): la velocidad se divide entre "
+                "el tamaño de palma, no entre la escala del paso 4; con ella las "
+                "`velocities` de los cuadros de canto salen ~5 veces mayores. "
+                "Paso 5 (v3): los cuadros de canto sostienen el ángulo del primero."
+            ),
+            stream=(
+                moving_sequence(hand, ((0.0, 0.0),)).frames[0],
+                *moving_sequence(
+                    _with_middle_mcp_at(hand, 20.0),
+                    tuple((6.0 * i, 0.0) for i in range(1, 8)),
+                ).frames,
+            ),
+        ),
+        SequenceCase(
+            id="rotation_hysteresis",
+            description=(
+                "La palma pasa de frente a canto, se queda a medio girar y vuelve "
+                "de frente: s/palma ≈ 1, 0.2, 0.5, 0.5, 0.9."
+            ),
+            validates=(
+                "Paso 5 (v3): histéresis con `rotation_off_ratio` y "
+                "`rotation_on_ratio`. El 0.5 queda entre los dos cortes y conserva "
+                "el estado anterior (no fiable), así que sostiene el ángulo; el 0.9 "
+                "vuelve a usar el suyo."
+            ),
+            stream=tuple(
+                moving_sequence(pose, ((0.0, 0.0),)).frames[0]
+                for pose in (
+                    hand,
+                    _with_middle_mcp_at(hand, 20.0),
+                    _with_middle_mcp_at(hand, 50.0),
+                    _with_middle_mcp_at(hand, 50.0),
+                    _with_middle_mcp_at(hand, 90.0),
+                )
+            ),
+        ),
+        SequenceCase(
             id="too_few_source_frames",
             description="Dos frames: por debajo de `dtw.min_source_frames`.",
             validates=(
@@ -404,6 +473,25 @@ def sequence_cases() -> tuple[SequenceCase, ...]:
             description="El detector pierde la mano en el último frame.",
             validates="§0.3: la secuencia simplemente se corta antes.",
             stream=(*hook[:-1], InvalidFrame(reason=InvalidReason.NO_HAND)),
+        ),
+        SequenceCase(
+            id="depth_approach",
+            description=(
+                "La mano se acerca a la cámara sin desplazar la muñeca: su tamaño "
+                "aparente crece hasta 1.6 veces."
+            ),
+            validates=(
+                "§3.1 (v4): τ ≈ 0 y δ_t = ln(m_t / m_0) crece hasta ln 1.6; es "
+                "la componente 45 de g_t, ponderada por w_δ."
+            ),
+            stream=tuple(
+                to_frame(
+                    scaled(translated(hand, *CENTER), 1.0 + 0.6 * i / 9),
+                    width=1280,
+                    height=720,
+                )
+                for i in range(10)
+            ),
         ),
     )
 
@@ -459,6 +547,7 @@ def _run_expectation(features: SequenceFeatures, length: int) -> dict[str, Any]:
         "static_features": list(features.static.shape.values),
         "mean_scale": features.trajectory.mean_scale,
         "trajectory": [list(point) for point in features.trajectory.points],
+        "depth": list(features.trajectory.depth),
         # §6: contrato de segmentación, versionado aparte de las features.
         "scales": list(features.scales),
         "velocities": list(features.velocities),
@@ -501,6 +590,271 @@ def build_sequence_case(case: SequenceCase, config: Config) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class GapCase:
+    """Un flujo con huecos, la política con que se reconstruye y por qué importa."""
+
+    id: str
+    description: str
+    validates: str
+    stream: FrameStream
+    max_gap_frames: int
+    max_fraction: float
+
+
+def gap_cases() -> tuple[GapCase, ...]:
+    """Los cinco casos del Bloque 2 (ADR 0021)."""
+    hand = canonical_hand()
+    moving = moving_sequence(hand, tuple((12.0 * i, 4.0 * i) for i in range(10))).frames
+    hueco = InvalidFrame(reason=InvalidReason.NO_HAND)
+
+    def con_huecos(frames: tuple[RawFrame, ...], perdidos: set[int]) -> FrameStream:
+        return tuple(hueco if i in perdidos else f for i, f in enumerate(frames))
+
+    izquierda = tuple(
+        f if i < 5 else replace(f, handedness=Handedness.LEFT)
+        for i, f in enumerate(moving)
+    )
+    return (
+        GapCase(
+            id="gap_short_middle",
+            description="Dos frames perdidos a mitad de un trazo.",
+            validates=(
+                "Bloque 2: el hueco se rellena interpolando los landmarks crudos, "
+                "`a + (b - a) · t` con `t = k / (n + 1)`."
+            ),
+            stream=con_huecos(moving, {4, 5}),
+            max_gap_frames=5,
+            max_fraction=0.25,
+        ),
+        GapCase(
+            id="gap_too_long",
+            description="Seis frames perdidos con un máximo de cinco.",
+            validates="Bloque 2: un hueco más largo que el máximo no se rellena.",
+            stream=con_huecos(moving, {2, 3, 4, 5, 6, 7}),
+            max_gap_frames=5,
+            max_fraction=0.9,
+        ),
+        GapCase(
+            id="gap_at_edges",
+            description="Frames perdidos al principio y al final.",
+            validates=("Bloque 2: los huecos del borde no se rellenan, se recortan."),
+            stream=con_huecos(moving, {0, 1, 9}),
+            max_gap_frames=5,
+            max_fraction=0.25,
+        ),
+        GapCase(
+            id="gap_hand_changed",
+            description="La mano declarada cambia a través del hueco.",
+            validates="Bloque 2: no se interpola entre dos manos distintas.",
+            stream=con_huecos(izquierda, {4}),
+            max_gap_frames=5,
+            max_fraction=0.25,
+        ),
+        GapCase(
+            id="gap_too_much_interpolated",
+            description="Tres de diez frames perdidos con un máximo del 25%.",
+            validates=(
+                "Bloque 2: la fracción interpolada se mide sobre la secuencia "
+                "resultante, con `>`."
+            ),
+            stream=con_huecos(moving, {3, 4, 5}),
+            max_gap_frames=5,
+            max_fraction=0.25,
+        ),
+    )
+
+
+def build_gap_case(case: GapCase) -> dict[str, Any]:
+    outcome = fill_gaps(case.stream, GapPolicy(case.max_gap_frames, case.max_fraction))
+    expected: dict[str, Any]
+    if isinstance(outcome, GapRejected):
+        expected = {
+            "outcome": "rejected",
+            "reason": str(outcome.reason),
+            "frame_index": outcome.frame_index,
+        }
+    else:
+        expected = {
+            "outcome": "filled",
+            "interpolated": outcome.interpolated,
+            "trimmed_start": outcome.trimmed_start,
+            "trimmed_end": outcome.trimmed_end,
+            "frames": [_frame_input(frame) for frame in outcome.sequence.frames],
+        }
+    return {
+        "id": case.id,
+        "description": case.description,
+        "validates": case.validates,
+        "input": {
+            "frames": [_slot_input(slot) for slot in case.stream],
+            "max_gap_frames": case.max_gap_frames,
+            "max_fraction": case.max_fraction,
+        },
+        "expected": expected,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Preprocesado del flujo: plausibilidad (§0.4) y One Euro (§4), v4
+# --------------------------------------------------------------------------- #
+
+#: Marcas de tiempo irregulares a propósito: los dos filtros usan el dt real.
+_TIEMPOS_IRREGULARES_MS = (
+    0.0,
+    33.0,
+    67.0,
+    83.0,
+    117.0,
+    150.0,
+    200.0,
+    233.0,
+    267.0,
+    300.0,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TimedCase:
+    """Un flujo con marcas de tiempo y los parámetros con que se filtra."""
+
+    id: str
+    description: str
+    validates: str
+    frames: tuple[RawFrame, ...]
+    times_ms: tuple[float, ...]
+
+
+def _a_ritmo(frames: tuple[RawFrame, ...], paso_ms: float) -> tuple[float, ...]:
+    return tuple(i * paso_ms for i in range(len(frames)))
+
+
+def plausibility_cases() -> tuple[TimedCase, ...]:
+    """Un hueso que se estira, un salto de palma y el reinicio tras 100 ms."""
+    hand = translated(canonical_hand(), *CENTER)
+    quieta = to_frame(hand, width=1280, height=720)
+    estirada = list(hand)
+    x, y, z = hand[8]
+    estirada[8] = (x + 300.0, y, z)
+    con_hueso = (
+        *(quieta,) * 16,
+        to_frame(tuple(estirada), width=1280, height=720),
+        *(quieta,) * 3,
+    )
+    lejos = to_frame(translated(hand, 400.0, 0.0), width=1280, height=720)
+    con_salto = (*(quieta,) * 5, *(lejos,) * 6)
+    return (
+        TimedCase(
+            id="plausibility_bone",
+            description=(
+                "Dieciséis frames de la misma mano y uno con la punta del índice "
+                "300 px más allá."
+            ),
+            validates=(
+                "§0.4: con 15 frames de referencia, un hueso que se aparta de su "
+                "mediana más de bone_max_deviation palmas invalida el frame "
+                "(BONE); el siguiente, normal, se acepta."
+            ),
+            frames=con_hueso,
+            times_ms=_a_ritmo(con_hueso, 1000.0 / 30.0),
+        ),
+        TimedCase(
+            id="plausibility_jump_and_reset",
+            description=(
+                "La mano entera salta 400 px entre dos frames y se queda allí."
+            ),
+            validates=(
+                "§0.4: el salto de palma por encima de max_palm_speed_per_s es "
+                "JUMP; tras reset_after_ms de rechazos seguidos, la referencia "
+                "se reinicia y la mano nueva se acepta."
+            ),
+            frames=con_salto,
+            times_ms=_a_ritmo(con_salto, 1000.0 / 30.0),
+        ),
+    )
+
+
+def one_euro_cases() -> tuple[TimedCase, ...]:
+    """Un trazo y una mano quieta con temblor, los dos con dt irregular."""
+    hand = canonical_hand()
+    trazo = moving_sequence(hand, arc_offsets(10)).frames
+    temblor = moving_sequence(
+        hand, tuple((1.5 * (-1) ** i, 0.5 * (i % 3)) for i in range(10))
+    ).frames
+    return (
+        TimedCase(
+            id="one_euro_stroke",
+            description="Un gancho como el de la J con marcas de tiempo irregulares.",
+            validates=(
+                "§4: el filtro sobre las 63 coordenadas crudas con el dt real, la "
+                "velocidad en palmas por segundo y el primer frame intacto."
+            ),
+            frames=trazo,
+            times_ms=_TIEMPOS_IRREGULARES_MS,
+        ),
+        TimedCase(
+            id="one_euro_jitter",
+            description="La mano quieta con un temblor de un par de píxeles.",
+            validates="§4: a baja velocidad el corte es min_cutoff y el temblor baja.",
+            frames=temblor,
+            times_ms=_TIEMPOS_IRREGULARES_MS,
+        ),
+    )
+
+
+def _timed_input(case: TimedCase) -> dict[str, Any]:
+    return {
+        "frames": [_frame_input(frame) for frame in case.frames],
+        "times_ms": list(case.times_ms),
+    }
+
+
+def build_plausibility_case(
+    case: TimedCase, params: PlausibilityParams
+) -> dict[str, Any]:
+    marcados = tuple(
+        replace(frame, timestamp_ms=t)
+        for frame, t in zip(case.frames, case.times_ms, strict=True)
+    )
+    salida = tuple(filter_stream(marcados, params, fps=30.0))
+    return {
+        "id": case.id,
+        "description": case.description,
+        "validates": case.validates,
+        "input": {**_timed_input(case), "params": params.to_json()},
+        "expected": {
+            "implausible": [
+                slot.detail if isinstance(slot, InvalidFrame) else None
+                for slot in salida
+            ]
+        },
+    }
+
+
+def build_one_euro_case(case: TimedCase, params: OneEuroParams) -> dict[str, Any]:
+    salida = filter_sequence(Sequence(frames=case.frames), case.times_ms, params)
+    return {
+        "id": case.id,
+        "description": case.description,
+        "validates": case.validates,
+        "input": {**_timed_input(case), "params": params.to_json()},
+        "expected": {"frames": [_frame_input(frame) for frame in salida.frames]},
+    }
+
+
+#: Los parámetros de los casos viajan en cada caso, no salen de `config.yaml`:
+#: los golden fijan las cuentas, no la calibración.
+_PLAUSIBILIDAD = PlausibilityParams(
+    enabled=True,
+    bone_max_deviation=0.45,
+    bone_reference_frames=15,
+    max_mcp_dorsal_deg=None,
+    max_palm_speed_per_s=30.0,
+    reset_after_ms=100.0,
+)
+_ONE_EURO = OneEuroParams(enabled=True, min_cutoff=0.5, beta=1.0, d_cutoff=2.0)
+
+
 def build_document(config: Config) -> dict[str, Any]:
     """Arma el documento completo de golden vectors."""
     cases = [build_frame_case(case, config) for case in frame_cases()]
@@ -518,14 +872,23 @@ def build_document(config: Config) -> dict[str, Any]:
         "generated_by": "lsm.cli.golden — Python es la referencia normativa",
         "config": {
             "trajectory_weight": config.features.trajectory_weight,
+            "depth_weight": config.features.depth_weight,
             "min_source_frames": config.dtw.min_source_frames,
-            "smoothing_alpha": config.smoothing.alpha,
+            "preprocessing": preprocessing_record(config),
             "resample_length": RESAMPLE_LENGTH,
             "min_scale": MIN_SCALE,
         },
         "cases": cases,
         "sequence_cases": [
             build_sequence_case(case, config) for case in sequence_cases()
+        ],
+        "gap_cases": [build_gap_case(case) for case in gap_cases()],
+        "plausibility_cases": [
+            build_plausibility_case(case, _PLAUSIBILIDAD)
+            for case in plausibility_cases()
+        ],
+        "one_euro_cases": [
+            build_one_euro_case(case, _ONE_EURO) for case in one_euro_cases()
         ],
     }
 

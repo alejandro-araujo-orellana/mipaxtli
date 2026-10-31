@@ -69,6 +69,7 @@ from lsm.io.corpus import (
     load_corpus,
 )
 from lsm.io.glossary import DEFAULT_GLOSSARY, parse_confundible, read_letter_table
+from lsm.preprocessing import Preprocessing
 from lsm.types import UNKNOWN_LABEL
 
 DEFAULT_OUTPUT = Path("data/models/eval")
@@ -84,7 +85,7 @@ TOP_PAIRS: Final = 15
 # La rejilla de calibración
 # --------------------------------------------------------------------------- #
 #
-# `features.trajectory_weight` y `segmentation.velocity_threshold` se barren
+# `features.trajectory_weight` y `segmentation.velocity_threshold_per_s` se barren
 # aunque **no puedan** mover el accuracy del camino estático: el primero solo
 # pondera el canal de trayectoria, que `static_knn` no usa, y el segundo solo lo
 # consume la máquina de estados, que sobre muestras ya recortadas no interviene.
@@ -104,7 +105,10 @@ _FULL_GRID: Final[tuple[Axis, ...]] = (
     Axis(path="static_knn.min_margin", values=(0.50, 0.55, 0.60, 0.70, 0.80)),
     Axis(path="quality.max_dispersion", values=(0.02, 0.04, 0.08, 0.16, 0.32)),
     Axis(path="features.trajectory_weight", values=(0.0, 4.0, 20.0)),
-    Axis(path="segmentation.velocity_threshold", values=(0.01, 0.02, 0.05)),
+    # Tope en 0.025 y no 0.05 desde el ADR 0015: velocity_threshold no puede
+    # superar a segmentation.motion_threshold, y el eje es inerte por
+    # construccion para este camino, asi que el valor alto no medía nada.
+    Axis(path="segmentation.velocity_threshold_per_s", values=(0.3, 0.45, 0.6)),
 )
 
 _SMALL_GRID: Final[tuple[Axis, ...]] = (
@@ -113,7 +117,7 @@ _SMALL_GRID: Final[tuple[Axis, ...]] = (
     Axis(path="static_knn.min_margin", values=(0.50, 0.80)),
     Axis(path="quality.max_dispersion", values=(0.02, 0.32)),
     Axis(path="features.trajectory_weight", values=(0.0, 20.0)),
-    Axis(path="segmentation.velocity_threshold", values=(0.01, 0.05)),
+    Axis(path="segmentation.velocity_threshold_per_s", values=(0.3, 0.6)),
 )
 
 GRIDS: Final[dict[str, tuple[Axis, ...]]] = {
@@ -452,7 +456,7 @@ def _seccion_barrido(result: SweepResult | None) -> str:
             "nada, porque no participan en el camino estático. "
             "`features.trajectory_weight` solo pondera el canal de trayectoria "
             "(`feature-spec.md` §3.3) y `static_knn` consume la agregación del §2; "
-            "`segmentation.velocity_threshold` lo usa la máquina de estados para "
+            "`segmentation.velocity_threshold_per_s` lo usa la máquina de estados para "
             "decidir cuándo una ventana está quieta, y aquí las ventanas llegan "
             "ya recortadas. Que salgan planos está **medido**, no supuesto: el "
             "barrido vuelve a extraer las features de verdad al cambiar "
@@ -553,8 +557,8 @@ def _seccion_diagnostico(dataset: Dataset, config: Config) -> str:
         ],
         [
             "velocidad máxima",
-            "`segmentation.velocity_threshold`",
-            f"{config.segmentation.velocity_threshold}",
+            "`segmentation.velocity_threshold_per_s`",
+            f"{config.segmentation.velocity_threshold_per_s}",
             f"{_percentil(velocidades, 0.5):.4f}",
             f"{_percentil(velocidades, 0.95):.4f}",
             f"{max(velocidades, default=0.0):.4f}",
@@ -588,7 +592,8 @@ def _seccion_diagnostico(dataset: Dataset, config: Config) -> str:
             "## Diagnóstico empírico de umbrales",
             "",
             "Esta sección es lo que de verdad calibra los umbrales que el accuracy "
-            "no mueve. `velocity_threshold` y `min_trajectory_arc` no deciden nada "
+            "no mueve. `velocity_threshold_per_s` y `min_trajectory_arc` no deciden "
+            "nada "
             "sobre muestras ya recortadas, pero sí sobre el video en vivo de la "
             "Fase 3 y sobre qué se acepta al grabar — y hasta ahora sus valores "
             "eran, literalmente, «un punto de partida razonado, no medido».",
@@ -795,6 +800,10 @@ def main(argv: list[str] | None = None) -> int:
             args.raiz,
             PHASE2_LABELS,
             allow_synthetic=not args.sin_sintetico,
+            # Plausibilidad y huecos cortos, como en vivo, a la tasa nominal:
+            # la de la grabación (ADR 0021, ADR 0027).
+            preprocessing=Preprocessing.from_config(config, config.capture.camera_fps),
+            exclude_before=config.corpus.exclude_before,
             repetitions=args.repeticiones_sinteticas,
             signers=args.firmantes_sinteticos,
         )

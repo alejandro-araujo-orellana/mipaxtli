@@ -28,17 +28,30 @@ from lsm.config import Config
 from lsm.features import (
     ExtractionRejected,
     extract_sequence_features,
+    pair_velocity,
+    reference_scales,
     scale_to_pixels,
-    split_valid_runs,
+)
+from lsm.gaps import GapRejection
+from lsm.preprocessing import NotReconstructed, Preprocessing, reconstruct
+from lsm.segmentation import (
+    RejectionReason,
+    WindowDynamic,
+    WindowRejected,
+    frames_from_ms,
+    run_segmentation,
 )
 from lsm.types import (
     FrameSlot,
     FrameStream,
     Handedness,
     Landmark,
+    Prediction,
+    RawFrame,
     SampleKind,
     Sequence,
     TrajectoryChannel,
+    WindowOrigin,
 )
 
 #: Versión del criterio de aceptación de una muestra.
@@ -64,8 +77,6 @@ class Rejection(StrEnum):
     TOO_FEW_FRAMES = "TOO_FEW_FRAMES"
     #: El detector perdió la mano en algún punto de la ventana.
     HAS_GAPS = "HAS_GAPS"
-    #: El detector cambió de lateralidad a mitad de la muestra.
-    MIXED_HANDEDNESS = "MIXED_HANDEDNESS"
     #: σ por encima de `config.quality.max_dispersion`. Solo aplica a estáticas.
     UNSTABLE = "UNSTABLE"
     #: Algún frame tiene escala degenerada (paso 4 de `feature-spec.md`).
@@ -75,6 +86,19 @@ class Rejection(StrEnum):
     #: La trayectoria no recorrió lo suficiente. Solo aplica a dinámicas: es el
     #: espejo de `UNSTABLE`, y rechaza a la que **no** se movió.
     TRAJECTORY_TOO_SHORT = "TRAJECTORY_TOO_SHORT"
+    #: Se alcanzó `capture.dynamic_max_ms` sin que la máquina de estados
+    #: entregara el trazo cerrado (Bloque 4): la mano no se detuvo al terminar.
+    STROKE_NOT_CLOSED = "STROKE_NOT_CLOSED"
+    #: La máquina descartó el trazo por pasar de `motion_max_ms` (Bloque 4).
+    STROKE_TOO_LONG = "STROKE_TOO_LONG"
+    #: Se alcanzó `capture.dynamic_max_ms` y lo último que hizo la máquina fue
+    #: cortar un candidato por un hueco que no se pudo rellenar: la mano se
+    #: perdió a mitad del trazo (Paso 0).
+    STROKE_INTERRUPTED = "STROKE_INTERRUPTED"
+    #: Demasiados frames rellenados por interpolación: en el trazo que la
+    #: máquina descartó (`DYNAMIC_TOO_MUCH_INTERPOLATED`) o en la ventana
+    #: (`dynamic_max_interpolated_fraction`). Solo dinámicas (Paso 0).
+    TOO_MUCH_INTERPOLATED = "TOO_MUCH_INTERPOLATED"
 
 
 #: Qué hacer ante cada rechazo, en palabras de quien está frente a la cámara.
@@ -89,11 +113,14 @@ class Rejection(StrEnum):
 _INSTRUCCIONES: Final[dict[Rejection, str]] = {
     Rejection.TOO_FEW_FRAMES: "faltan frames: manten la sena un momento mas",
     Rejection.HAS_GAPS: "se perdio la mano: acercala o mejora la luz",
-    Rejection.MIXED_HANDEDNESS: "lateralidad inconsistente: una sola mano en cuadro",
     Rejection.UNSTABLE: "demasiado movimiento: sosten la mano mas quieta",
     Rejection.DEGENERATE_SCALE: "mano degenerada: alejala un poco de la camara",
     Rejection.TOO_MANY_FRAMES: "grabacion demasiado larga: repite el trazo mas corto",
     Rejection.TRAJECTORY_TOO_SHORT: "falta recorrido: marca el trazo de la letra",
+    Rejection.STROKE_NOT_CLOSED: "no se cerro el trazo: deten la mano al terminar",
+    Rejection.STROKE_TOO_LONG: "trazo demasiado largo: hazlo de una vez y detente",
+    Rejection.STROKE_INTERRUPTED: "se perdio la mano a mitad del trazo: mejora la luz",
+    Rejection.TOO_MUCH_INTERPOLATED: "demasiados cuadros sin mano en el trazo",
 }
 
 
@@ -227,15 +254,15 @@ def minimum_frames(kind: SampleKind, config: Config) -> int:
 
 
 def maximum_frames(kind: SampleKind, config: Config) -> int | None:
-    """Tope de frames del modo, o `None` si no lo hay.
+    """Tope de frames de una muestra, o `None` si el modo no tiene.
 
-    Una estática no tiene tope: se guarda la cola del buffer circular, que por
-    construcción mide `static_frames`. Una dinámica sí, porque la graba una
-    persona pulsando una tecla y olvidarse de cerrarla es lo más fácil del mundo.
+    Una estática no lo necesita: su ventana tiene el tamaño que por construcción
+    mide `static_frames`. Una dinámica sí: desde el Bloque 4 es el tope de tiempo
+    de la grabación, `dynamic_max_ms`, a la tasa nominal.
     """
     if kind is SampleKind.STATIC:
         return None
-    return config.capture.dynamic_max_frames
+    return frames_from_ms(config.capture.dynamic_max_ms, config.capture.camera_fps)
 
 
 def evaluate_window(
@@ -288,12 +315,25 @@ def evaluate_window(
         return rechazo(Rejection.TOO_MANY_FRAMES)
 
     stream: FrameStream = tuple(buffered.slot for buffered in frames)
-    runs = split_valid_runs(stream)
-    if len(runs) != 1 or len(runs[0]) != count:
-        return rechazo(Rejection.HAS_GAPS)
+    # Se mide sobre lo que verá el entrenamiento (`to_sample`): plausibilidad,
+    # relleno de huecos cortos en una dinámica (Bloque 2, ADR 0021; la muestra se
+    # guarda con los huecos tal como ocurrieron) y One Euro (ADR 0027, 0028).
+    reconstruida = reconstruct(
+        stream,
+        kind,
+        Preprocessing.from_config(config, config.capture.camera_fps),
+    )
+    if isinstance(reconstruida, NotReconstructed):
+        return rechazo(
+            Rejection.TOO_MUCH_INTERPOLATED
+            if GapRejection.TOO_MUCH_INTERPOLATED.value in reconstruida.detail
+            else Rejection.HAS_GAPS
+        )
+    sequence = reconstruida.sequence
 
-    sequence = runs[0]
-    handedness = _consistent_handedness(sequence)
+    # La mano es la declarada de la sesión, igual en todos los frames por
+    # construcción (ADR 0017): ya no hay «lateralidad mixta» que rechazar.
+    handedness = sequence.frames[0].handedness
 
     extraction = extract_sequence_features(sequence, config)
     if isinstance(extraction, ExtractionRejected):
@@ -308,13 +348,13 @@ def evaluate_window(
         )
 
     dispersion = extraction.static.dispersion
-    scale_px = _mean_scale_px(sequence, extraction.scales)
+    # El metadato de distancia sigue con muñeca → nudillo 9, con la que se
+    # calibró `Distance`; desde FEATURE_SPEC 3 no es la escala de las features.
+    scale_px = _mean_scale_px(sequence, reference_scales(sequence))
     arc = trajectory_arc_length(extraction.trajectory)
 
     rejection: Rejection | None = None
-    if handedness is None:
-        rejection = Rejection.MIXED_HANDEDNESS
-    elif kind is SampleKind.STATIC:
+    if kind is SampleKind.STATIC:
         if dispersion > config.quality.max_dispersion:
             rejection = Rejection.UNSTABLE
     elif arc < config.capture.min_trajectory_arc:
@@ -343,21 +383,6 @@ def _mean_luminance(frames: Iterable[BufferedFrame]) -> float:
         total += buffered.luminance
         count += 1
     return total / count if count else 0.0
-
-
-def _consistent_handedness(sequence: Sequence) -> Handedness | None:
-    """La lateralidad de la ventana, o `None` si el detector cambió de idea.
-
-    Un cambio a mitad de muestra no es un matiz: el paso 2 de `feature-spec.md`
-    espeja en X según este valor, así que media muestra saldría reflejada respecto
-    de la otra media y el vector promedio del §2 describiría una mano que no
-    existe. Es raro, pero pasa en cuanto hay dos personas en el encuadre.
-    """
-    first = sequence.frames[0].handedness
-    for frame in sequence.frames:
-        if frame.handedness is not first:
-            return None
-    return first
 
 
 def _mean_scale_px(sequence: Sequence, scales: tuple[float, ...]) -> float:
@@ -401,3 +426,128 @@ def preview_position(
     """
     x = 1.0 - landmark.x if mirrored else landmark.x
     return (round(x * width), round(landmark.y * height))
+
+
+# --------------------------------------------------------------------------- #
+# Bloque 4 — la muestra dinámica la delimita la máquina de estados
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True, slots=True)
+class DelimitedStroke:
+    """Dónde está, en el flujo, el trazo que entregó la máquina de estados.
+
+    `start` es el primer frame del trazo y `end` el frame en que la máquina lo
+    entregó (DYNAMIC_EMIT), los dos incluidos. Entre `start + stroke_frames` y
+    `end` está el reposo que lo cerró: se guarda con la muestra para que
+    reproducirla cierre el trazo sola, sin fabricar ningún reposo (Bloque 4).
+    """
+
+    start: int
+    end: int
+    #: Frames del trazo propiamente dicho: lo que recibe el clasificador.
+    stroke_frames: int
+
+
+def _ningun_clasificador(_window: Sequence, _origin: WindowOrigin) -> Prediction:
+    """La captura no reconoce letras: solo quiere saber dónde está el trazo."""
+    return Prediction.unknown()
+
+
+def delimit_dynamic_stroke(
+    stream: Iterable[FrameSlot], config: Config, fps: float
+) -> DelimitedStroke | Rejection:
+    """El primer trazo que la máquina de estados entregaría en este flujo.
+
+    Es **la misma** máquina que usa la demo (`run_segmentation`), con la misma
+    tasa, así que el trazo guardado es exactamente el segmento que el
+    clasificador va a recibir en vivo (Bloque 4). Consume `stream` perezosamente
+    y se detiene en cuanto hay trazo: en vivo, `stream` es la cámara, y termina
+    cuando se acaba el tiempo de la grabación.
+
+    - un trazo entregado → `DelimitedStroke`;
+    - la máquina lo descartó por largo → `STROKE_TOO_LONG`;
+    - `stream` se acabó sin trazo → el motivo de lo último que le pasó a un
+      candidato: `STROKE_INTERRUPTED` si lo cortó un hueco que no se pudo
+      rellenar, `TOO_MUCH_INTERPOLATED` si se cerró demasiado reconstruido, y
+      `STROKE_NOT_CLOSED` si no le pasó nada de eso (Paso 0).
+
+    Un candidato interrumpido o demasiado reconstruido no rechaza en el acto: la
+    grabación sigue y quien firma puede volver a hacer la letra antes del tope.
+    El motivo solo decide qué se le dice, y con qué etiqueta se guarda el
+    intento, si el tope llega sin trazo.
+    """
+    motivo = Rejection.STROKE_NOT_CLOSED
+    for evento in run_segmentation(stream, config, _ningun_clasificador, fps=fps):
+        if isinstance(evento, WindowDynamic):
+            return DelimitedStroke(
+                start=evento.start_frame_index,
+                end=evento.frame_index,
+                stroke_frames=len(evento.window.frames),
+            )
+        if not isinstance(evento, WindowRejected):
+            continue
+        if evento.reason is RejectionReason.DYNAMIC_TOO_LONG:
+            return Rejection.STROKE_TOO_LONG
+        if evento.reason is RejectionReason.DYNAMIC_INTERRUPTED:
+            motivo = Rejection.STROKE_INTERRUPTED
+        elif evento.reason is RejectionReason.DYNAMIC_TOO_MUCH_INTERPOLATED:
+            motivo = Rejection.TOO_MUCH_INTERPOLATED
+    return motivo
+
+
+@dataclass(frozen=True, slots=True)
+class ResegmentedStroke:
+    """Un intento guardado que, segmentado otra vez, da una muestra aceptable."""
+
+    stroke: DelimitedStroke
+    quality: WindowQuality
+
+
+def resegment_attempt(
+    frames: FrameStream, config: Config, fps: float
+) -> ResegmentedStroke | Rejection:
+    """Vuelve a pasar un intento dinámico rechazado por la captura (Paso 0).
+
+    Es exactamente lo que hace `lsm-capture grabar` con la cámara: la máquina
+    delimita el trazo (`delimit_dynamic_stroke`) y la ventana del trazo se
+    evalúa como cualquier muestra (`evaluate_window`). Con la configuración de
+    hoy un intento que ayer se perdió por un hueco puede salir entero, y así se
+    sabe sin volver a grabarlo.
+    """
+    trazo = delimit_dynamic_stroke(iter(frames), config, fps)
+    if isinstance(trazo, Rejection):
+        return trazo
+    ventana = frames[trazo.start : trazo.start + trazo.stroke_frames]
+    calidad = evaluate_window(
+        tuple(BufferedFrame(slot=slot, luminance=0.0) for slot in ventana),
+        SampleKind.DYNAMIC,
+        config,
+    )
+    if calidad.rejection is not None:
+        return calidad.rejection
+    return ResegmentedStroke(stroke=trazo, quality=calidad)
+
+
+def final_velocity(frames: FrameStream, config: Config) -> float | None:
+    """La velocidad de cierre (§6.1.2) del último frame, en unidades de mano por
+    segundo a la tasa nominal: si la mano seguía moviéndose al cortar.
+
+    `None` si el flujo no tiene frames válidos suficientes para medirla.
+    """
+    fps = float(config.capture.camera_fps)
+    k = frames_from_ms(config.segmentation.closing_window_ms, fps)
+    validos = [f for f in frames if isinstance(f, RawFrame)]
+    if len(validos) <= k:
+        return None
+    velocidad = pair_velocity(validos[-1 - k], validos[-1], config)
+    return None if velocidad is None else velocidad / k * fps
+
+
+def is_truncated(frames: FrameStream, config: Config) -> bool:
+    """Una dinámica grabada antes del Bloque 4 que acaba con la mano en marcha."""
+    velocidad = final_velocity(frames, config)
+    return (
+        velocidad is not None
+        and velocidad >= config.segmentation.motion_threshold_per_s
+    )

@@ -33,15 +33,18 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
 from lsm.capture import CAPTURE_SPEC_VERSION
 from lsm.features import FEATURE_SPEC_VERSION
-from lsm.io.dataset import iter_sample_paths, read_sample
+from lsm.io.dataset import iter_sample_paths, read_sample, read_truncated_manifest
+from lsm.preprocessing import Preprocessing
 from lsm.segmentation import SEGMENTATION_SPEC_VERSION
-from lsm.synthetic import synthetic_samples
+from lsm.synthetic import synthetic_dynamic_samples, synthetic_samples
 from lsm.types import Sample
 
 #: Cómo se nombra el corpus sintético en la huella y en el reporte.
@@ -78,6 +81,13 @@ class Provenance:
     #: contenedor sin `.git`, y no es un error: la huella del contenido ya
     #: identifica los datos, esto identifica el código que los leyó.
     git_commit: str | None
+    #: Dinámicas truncadas que se dejaron fuera por el manifiesto (Bloque 4).
+    excluded_truncated: int = 0
+    #: Muestras de una letra grabadas antes de la fecha desde la que vale su
+    #: definición (`corpus.exclude_before`).
+    excluded_by_date: int = 0
+    #: (letra/firmante, muestras) de las excluidas por fecha.
+    excluded_by_date_detail: tuple[tuple[str, int], ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -89,6 +99,9 @@ class Provenance:
             "sessions": list(self.sessions),
             "labels": list(self.labels),
             "git_commit": self.git_commit,
+            "excluded_truncated": self.excluded_truncated,
+            "excluded_by_date": self.excluded_by_date,
+            "excluded_by_date_detail": dict(self.excluded_by_date_detail),
             "feature_spec_version": FEATURE_SPEC_VERSION,
             "segmentation_spec_version": SEGMENTATION_SPEC_VERSION,
             "capture_spec_version": CAPTURE_SPEC_VERSION,
@@ -168,8 +181,14 @@ def _describe(
     synthetic: bool,
     fingerprint: str,
     repo: Path,
+    excluded_truncated: int = 0,
+    excluded_by_date: int = 0,
+    excluded_by_date_detail: tuple[tuple[str, int], ...] = (),
 ) -> Provenance:
     return Provenance(
+        excluded_truncated=excluded_truncated,
+        excluded_by_date=excluded_by_date,
+        excluded_by_date_detail=excluded_by_date_detail,
         source=source,
         synthetic=synthetic,
         fingerprint=fingerprint,
@@ -189,26 +208,65 @@ def load_corpus(
     repetitions: int = SYNTHETIC_REPETITIONS,
     signers: int = SYNTHETIC_SIGNERS,
     repo: Path | None = None,
+    dynamic_labels: tuple[str, ...] = (),
+    preprocessing: Preprocessing | None = None,
+    exclude_before: Mapping[str, datetime] | None = None,
 ) -> Corpus:
     """Lee `data/raw`; si está vacío y se permite, genera el corpus sintético.
 
     Levanta `CorpusError` cuando no hay muestras y el sintético está desactivado.
     El mensaje dice qué falta y cómo grabarlo: quien llegue aquí probablemente
     acaba de clonar el repositorio.
+
+    `dynamic_labels` solo afecta al corpus sintético: añade muestras dinámicas
+    de esas letras (Fase 5). Con grabaciones reales se lee todo lo que haya, y
+    quien consume filtra. Vacío por defecto para que el corpus sintético de la
+    Fase 2 —y su huella— sigan siendo exactamente los de antes.
+
+    `exclude_before` (`config.corpus.exclude_before`): letra → instante desde
+    el que valen sus muestras. Las de `timestamp` anterior quedan fuera sin
+    borrarse, y la procedencia las cuenta por letra y firmante.
     """
     repo = repo or Path.cwd()
-    paths = list(iter_sample_paths(root))
+    # Bloque 4: las dinámicas truncadas del manifiesto quedan fuera, sin borrarse.
+    # La huella se calcula sobre lo que sí entra: es otro corpus.
+    truncadas = read_truncated_manifest(root)
+    todas = list(iter_sample_paths(root))
+    no_truncadas = [p for p in todas if p.relative_to(root).as_posix() not in truncadas]
+    leidas = [(path, read_sample(path)) for path in no_truncadas]
+    limites = exclude_before or {}
+    vigentes = [
+        (path, almacenada)
+        for path, almacenada in leidas
+        if (limite := limites.get(almacenada.metadata.label)) is None
+        or almacenada.metadata.timestamp >= limite
+    ]
+    fuera: dict[str, int] = {}
+    for _, almacenada in leidas:
+        meta = almacenada.metadata
+        limite = limites.get(meta.label)
+        if limite is not None and meta.timestamp < limite:
+            clave = f"{meta.label}/{meta.signer_id}"
+            fuera[clave] = fuera.get(clave, 0) + 1
 
-    if paths:
-        samples = tuple(read_sample(path).to_sample() for path in paths)
+    # Con grabaciones reales nunca se cae al sintético, aunque las exclusiones
+    # dejen el corpus vacío: eso tiene que verse, no taparse con manos de mentira.
+    if leidas:
+        # `preprocessing`: plausibilidad y relleno, como un trazo en vivo.
+        samples = tuple(
+            almacenada.to_sample(preprocessing) for _, almacenada in vigentes
+        )
         return Corpus(
             samples=samples,
             provenance=_describe(
                 samples,
                 source=root.as_posix(),
                 synthetic=False,
-                fingerprint=_fingerprint_of_files(paths, root),
+                fingerprint=_fingerprint_of_files([p for p, _ in vigentes], root),
                 repo=repo,
+                excluded_truncated=len(todas) - len(no_truncadas),
+                excluded_by_date=len(leidas) - len(vigentes),
+                excluded_by_date_detail=tuple(sorted(fuera.items())),
             ),
         )
 
@@ -227,6 +285,10 @@ def load_corpus(
         sessions=SYNTHETIC_SESSIONS,
         repetitions=repetitions,
     )
+    if dynamic_labels:
+        samples = samples + synthetic_dynamic_samples(
+            dynamic_labels, signers=signers, repetitions=repetitions
+        )
     return Corpus(
         samples=samples,
         provenance=_describe(

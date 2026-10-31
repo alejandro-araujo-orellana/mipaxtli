@@ -34,7 +34,6 @@ from lsm.features import (
     reference_scale,
     resample,
     rotate_to_axis,
-    smooth_sequence,
     split_valid_runs,
     translate_to_origin,
 )
@@ -99,12 +98,15 @@ def test_el_vector_tiene_42_componentes_y_lleva_la_version_del_spec() -> None:
     assert isinstance(outcome, SequenceFeatures)
     assert len(outcome.static.shape) == NUM_FEATURES
     assert outcome.static.shape.spec_version == FEATURE_SPEC_VERSION
-    assert FEATURE_SPEC_VERSION == 1
+    assert FEATURE_SPEC_VERSION == 4
 
 
 def test_tras_el_pipeline_la_muneca_queda_en_el_origen_y_p9_en_0_1() -> None:
     """Postcondición de los pasos 3 y 5 del §1, y razón de que se conserven
-    componentes constantes en el vector: mantienen alineada la numeración."""
+    componentes constantes en el vector: mantienen alineada la numeración.
+
+    Desde FEATURE_SPEC 3 `p_9 = (0, s/m)`: vale `(0, 1)` aquí porque en la mano
+    canónica muñeca → nudillo 9 es el segmento más largo de la palma (`m = s`)."""
     values = features_of(base_sequence())
 
     wrist = 2 * int(LandmarkIndex.WRIST)
@@ -614,7 +616,7 @@ def test_un_solo_frame_se_replica() -> None:
     assert all(row == (3.0, -1.0) for row in out)
 
 
-def test_el_canal_dinamico_tiene_forma_24_por_44() -> None:
+def test_el_canal_dinamico_tiene_forma_24_por_45() -> None:
     outcome = extract_sequence_features(
         moving_sequence(canonical_hand(), arc_offsets(9)), CONFIG
     )
@@ -623,7 +625,7 @@ def test_el_canal_dinamico_tiene_forma_24_por_44() -> None:
     dynamic = outcome.dynamic
     assert not isinstance(dynamic, DynamicUnavailable)
     assert len(dynamic.rows) == RESAMPLE_LENGTH
-    assert all(len(row) == NUM_FEATURES + 2 for row in dynamic.rows)
+    assert all(len(row) == NUM_FEATURES + 3 for row in dynamic.rows)
 
 
 def test_el_canal_dinamico_pondera_la_trayectoria() -> None:
@@ -640,6 +642,12 @@ def test_el_canal_dinamico_pondera_la_trayectoria() -> None:
     for row, point in zip(dynamic.rows, resampled_trajectory, strict=True):
         assert row[NUM_FEATURES] == pytest.approx(weight * point[0], abs=TOL)
         assert row[NUM_FEATURES + 1] == pytest.approx(weight * point[1], abs=TOL)
+    depth_weight = CONFIG.features.depth_weight
+    resampled_depth = resample(
+        tuple((value,) for value in outcome.trajectory.depth), RESAMPLE_LENGTH
+    )
+    for row, (depth,) in zip(dynamic.rows, resampled_depth, strict=True):
+        assert row[NUM_FEATURES + 2] == pytest.approx(depth_weight * depth, abs=TOL)
 
 
 def test_una_secuencia_demasiado_corta_no_se_estira_a_24() -> None:
@@ -664,37 +672,8 @@ def test_una_secuencia_corta_conserva_sus_features_estaticas() -> None:
     assert len(outcome.static.shape) == NUM_FEATURES
 
 
-# --------------------------------------------------------------------------- #
-# §4 — suavizado
-# --------------------------------------------------------------------------- #
-
-
-def test_alpha_uno_desactiva_el_suavizado() -> None:
-    sequence = moving_sequence(canonical_hand(), arc_offsets(6))
-
-    assert smooth_sequence(sequence, 1.0) == sequence
-
-
-def test_el_suavizado_conserva_el_primer_frame_y_arrastra_los_siguientes() -> None:
-    sequence = moving_sequence(canonical_hand(), ((0.0, 0.0), (100.0, 0.0)))
-
-    smoothed = smooth_sequence(sequence, 0.5)
-
-    assert smoothed.frames[0] == sequence.frames[0]
-    original_x = sequence.frames[1].landmarks[0].x
-    previous_x = sequence.frames[0].landmarks[0].x
-    assert smoothed.frames[1].landmarks[0].x == pytest.approx(
-        0.5 * original_x + 0.5 * previous_x
-    )
-
-
-def test_el_suavizado_no_altera_los_metadatos_del_frame() -> None:
-    sequence = moving_sequence(canonical_hand(), arc_offsets(4))
-
-    smoothed = smooth_sequence(sequence, 0.4)
-
-    assert smoothed.frames[1].width == sequence.frames[1].width
-    assert smoothed.frames[1].handedness is sequence.frames[1].handedness
+# El §4 (One Euro) no pasa por `extract_sequence_features`: actúa sobre el flujo.
+# Sus tests están en `tests/test_one_euro.py`.
 
 
 # --------------------------------------------------------------------------- #
@@ -739,3 +718,83 @@ def test_la_velocidad_se_mide_en_unidades_de_mano_y_no_en_pixeles() -> None:
     for a, b in zip(far.velocities, near.velocities, strict=True):
         assert a == pytest.approx(b, abs=TOL)
     assert far.velocities[0] > 0.0
+
+
+def _palma_de_canto(
+    points: tuple[tuple[float, float, float], ...],
+) -> tuple[tuple[float, float, float], ...]:
+    """El nudillo del medio casi sobre la muñeca: la palma girada de canto, como
+    en la X. Los demás nudillos no se mueven."""
+    mutated = list(points)
+    wrist = points[0]
+    mutated[9] = (wrist[0] + 15.0, wrist[1], points[9][2])
+    return tuple(mutated)
+
+
+def test_el_tamano_de_palma_nunca_es_menor_que_la_escala_del_paso_4() -> None:
+    """Incluye muñeca → nudillo 9, que es la escala del paso 4. En la mano
+    canónica es ese mismo segmento: por eso los golden previos no cambiaron."""
+    from lsm.features import palm_size, reference_scale, translate_to_origin
+
+    mano = canonical_hand()
+    de_canto = _palma_de_canto(mano)
+
+    assert palm_size(mano) == pytest.approx(reference_scale(translate_to_origin(mano)))
+    assert palm_size(de_canto) >= reference_scale(translate_to_origin(de_canto))
+    # Con el nudillo 9 sobre la muñeca manda otro segmento (muñeca → nudillo
+    # del índice): el tamaño cambia unos puntos porcentuales, no se colapsa.
+    assert palm_size(de_canto) == pytest.approx(palm_size(mano), rel=0.05)
+
+
+def test_la_velocidad_no_se_dispara_con_la_palma_de_canto() -> None:
+    """El mismo desplazamiento en píxeles da casi la misma velocidad aunque el
+    nudillo del medio quede sobre la muñeca (SEGMENTATION_SPEC_VERSION 6, ADR
+    0019). Con la escala del paso 4 como divisor salía ~6 veces mayor. Se mide
+    con `pair_velocity`, que no pasa por el paso 5: una secuencia entera de
+    canto no se puede extraer (v3), pero sí tiene velocidad."""
+    from lsm.features import pair_velocity
+
+    offsets = ((0.0, 0.0), (20.0, 0.0))
+    normal = moving_sequence(canonical_hand(), offsets).frames
+    de_canto = moving_sequence(_palma_de_canto(canonical_hand()), offsets).frames
+
+    v_normal = pair_velocity(normal[0], normal[1], CONFIG)
+    v_canto = pair_velocity(de_canto[0], de_canto[1], CONFIG)
+
+    assert v_normal is not None
+    assert v_normal > 0.0
+    assert v_canto == pytest.approx(v_normal, rel=0.05)
+
+
+def test_la_velocidad_de_un_par_es_la_de_la_tuberia() -> None:
+    from lsm.features import pair_velocity
+
+    frames = moving_sequence(canonical_hand(), ((0.0, 0.0), (20.0, 5.0))).frames
+    outcome = extract_sequence_features(Sequence(frames=frames), CONFIG)
+
+    assert isinstance(outcome, SequenceFeatures)
+    assert pair_velocity(frames[0], frames[1], CONFIG) == pytest.approx(
+        outcome.velocities[0]
+    )
+
+
+def test_una_secuencia_entera_de_canto_se_rechaza() -> None:
+    """Paso 5 (v3): sin ningún frame fiable no hay rotación que aplicar."""
+    frames = still_sequence(_palma_de_canto(canonical_hand()), length=4).frames
+
+    outcome = extract_sequence_features(Sequence(frames=frames), CONFIG)
+
+    assert isinstance(outcome, ExtractionRejected)
+    assert outcome.reason is InvalidReason.PALM_EDGE_ON
+
+
+def test_los_frames_de_canto_sostienen_el_angulo_del_ultimo_fiable() -> None:
+    """Paso 5 (v3): un frame de canto entre dos de frente se gira con el ángulo
+    del anterior; con su propio ángulo —ruido— su vector saldría girado."""
+    from lsm.features import held_angles, rotation_reliability
+
+    fiables = rotation_reliability((1.0, 0.2, 0.5, 0.9, 0.5), 0.45, 0.6)
+    assert fiables == (True, False, False, True, True)
+    assert held_angles((0.1, 2.0, 3.0, 0.4, 0.5), fiables) == (0.1, 0.1, 0.1, 0.4, 0.5)
+    assert held_angles((1.0, 2.0), (False, True)) == (2.0, 2.0)
+    assert held_angles((1.0, 2.0), (False, False)) is None

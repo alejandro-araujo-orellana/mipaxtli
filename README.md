@@ -83,6 +83,14 @@ temporales pasan a milisegundos derivados de la tasa **medida**, que resultó se
 17.8 fps y no los 30 que suponían los comentarios. `lsm-demo --medir-fps` mide esa
 tasa; ver la sección 6.1 de `docs/COMO-PROBAR.md`.
 
+**Fase 4 — texto a señas, cerrada.** Texto → señas: `lsm-signs reproducir
+"casa"`. Los 29 assets son esqueletos renderizados desde el dataset propio, con
+fuente y revisión por letra en `assets/signs/manifest.json`; ver ADR 0014. La
+revisión registrada la hizo un agente contra la descripción del glosario, no
+una persona: **ninguna persona ha mirado todavía los 29 assets**, y la
+validación por persona usuaria de LSM (el PENDIENTE-HUMANO G del glosario)
+sigue pendiente.
+
 **Nada de eso hace falta para trabajar en el núcleo.** MediaPipe y OpenCV son
 dependencias opcionales: `make test` pasa sin cámara, sin modelo y sin ninguna de
 las dos instaladas.
@@ -182,9 +190,9 @@ Y una vez por cámara, la calibración:
 uv run lsm-capture calibrar --confirmado-por "tu nombre"
 ```
 
-Levanta la mano **derecha** y comprueba que el preview dice `RIGHT`. Si dice
-`LEFT`, cancela con `q`, **invierte** `hands.mediapipe_reports_mirrored_handedness`
-en `config.yaml` y repite.
+Levanta la mano **derecha** junto a tu hombro derecho: arriba tiene que decir
+`entrada: SIN ESPEJAR` y entonces pulsas `S`. Comprueba que la cámara no espeje la
+imagen por su cuenta (ADR 0017).
 
 El valor de fábrica (`false`, o sea "no invertir") está medido contra MediaPipe
 1.0.1 y una webcam real, no deducido de la documentación — que dice lo contrario.
@@ -230,7 +238,7 @@ mirando el archivo después no hay forma de saber cuál era cuál.
 
 ```bash
 uv run lsm-capture grabar --sesion-prueba --firmante s01 --sesion ensayo \
-  --luz-nivel INDOOR --luz-direccion FRONTAL --distancia MEDIUM
+  --mano derecha --luz-nivel INDOOR --luz-direccion FRONTAL --distancia MEDIUM
 ```
 
 Escribe en `data/raw/pruebas/`, que no entra al dataset, y no exige el glosario

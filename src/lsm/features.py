@@ -35,7 +35,6 @@ from lsm.types import (
     FrameStream,
     Handedness,
     InvalidReason,
-    Landmark,
     LandmarkIndex,
     Point2,
     Points2,
@@ -55,7 +54,15 @@ from lsm.types import (
 # --------------------------------------------------------------------------- #
 
 #: Versión del contrato implementado por este módulo.
-FEATURE_SPEC_VERSION: Final = 1
+#:
+#: **v2** (ADR 0017): el paso 2 espeja según la mano **declarada** de la sesión,
+#: no según la etiqueta del detector cuadro a cuadro. Las cuentas son las mismas;
+#: cambia de dónde sale la entrada, y un modelo v1 se entrenó con la otra.
+#:
+#: **v4** (bloque de tolerancia, ADR 0034): plausibilidad anatómica (§0.4), One
+#: Euro sobre los landmarks crudos (§4) y δ, la profundidad relativa, como
+#: componente 45 de `g_t` (§3.1, §3.3). Una sola versión para las tres.
+FEATURE_SPEC_VERSION: Final = 4
 
 #: T_ref del §3.2: toda secuencia dinámica se remuestrea a esta longitud.
 RESAMPLE_LENGTH: Final = 24
@@ -84,7 +91,7 @@ class StaticFeatures:
 
 @dataclass(frozen=True, slots=True)
 class DynamicFeatures:
-    """Matriz `(24, 44)` del §3.3, lista para el DTW."""
+    """Matriz `(24, 45)` del §3.3, lista para el DTW."""
 
     rows: tuple[tuple[float, ...], ...]
     #: Cuántos frames válidos tenía la secuencia antes de remuestrear. Útil para
@@ -183,20 +190,100 @@ def reference_scale(points: Points3) -> float:
     return math.sqrt(x * x + y * y)
 
 
+#: Los segmentos del tamaño de palma (`feature-spec.md` §6.1, v6): muñeca →
+#: los cuatro nudillos, y nudillo del índice → nudillo del meñique.
+PALM_SEGMENTS: Final[tuple[tuple[int, int], ...]] = (
+    (LandmarkIndex.WRIST, LandmarkIndex.INDEX_MCP),
+    (LandmarkIndex.WRIST, LandmarkIndex.MIDDLE_MCP),
+    (LandmarkIndex.WRIST, LandmarkIndex.RING_MCP),
+    (LandmarkIndex.WRIST, LandmarkIndex.PINKY_MCP),
+    (LandmarkIndex.INDEX_MCP, LandmarkIndex.PINKY_MCP),
+)
+
+
+def palm_size(points: Points3) -> float:
+    """Tamaño de palma: la mayor distancia 2D entre los `PALM_SEGMENTS`.
+
+    El divisor de la velocidad del §6.1 desde `SEGMENTATION_SPEC_VERSION` 6. La
+    escala del paso 4 —muñeca → nudillo 9— se colapsa cuando ese segmento apunta
+    a la cámara (en la X queda en 0.17 del tamaño real, ADR 0019); la palma es
+    aproximadamente plana y muñeca → nudillo 9 y nudillo 5 → nudillo 17 son casi
+    perpendiculares, así que al girarla no pueden encogerse los dos a la vez.
+    Como incluye muñeca → nudillo 9, nunca es menor que la escala del paso 4.
+
+    Invariante a traslaciones: sirve igual sobre los puntos del paso 2 o del 3.
+    Los segmentos se recorren en el orden de `PALM_SEGMENTS`.
+    """
+    return max(
+        math.hypot(points[a][0] - points[b][0], points[a][1] - points[b][1])
+        for a, b in PALM_SEGMENTS
+    )
+
+
 def apply_scale(points: Points3, scale: float) -> Points3:
-    """Paso 4 (división). Tras esto, ‖p_9‖₂ = 1 en el plano XY."""
+    """Paso 4 (división). Desde la v3 `scale` es el tamaño de palma."""
     return tuple((x / scale, y / scale, z / scale) for x, y, z in points)
 
 
+def palm_axis_angle(points: Points3) -> float:
+    """θ del paso 5: el ángulo de muñeca → nudillo 9, `atan2(y_9, x_9)`."""
+    x9, y9, _ = points[LandmarkIndex.MIDDLE_MCP]
+    return math.atan2(y9, x9)
+
+
 def rotate_to_axis(points: Points3) -> Points3:
-    """Paso 5: alinea el eje de la palma con +Y. Tolera muñecas inclinadas.
+    """Paso 5 con el ángulo del propio frame. Ver `rotate_by`."""
+    return rotate_by(points, palm_axis_angle(points))
+
+
+def rotation_reliability(
+    ratios: tuple[float, ...], off: float, on: float
+) -> tuple[bool, ...]:
+    """Paso 5 (v3): qué frames tienen la palma lo bastante de frente.
+
+    `ratios` es `s_t / m_t` por frame. Histéresis: se empieza fiable; un frame
+    con ratio `< off` apaga, uno con ratio `≥ on` enciende, y en medio se
+    conserva el estado del frame anterior.
+    """
+    fiable = True
+    estados: list[bool] = []
+    for ratio in ratios:
+        if ratio < off:
+            fiable = False
+        elif ratio >= on:
+            fiable = True
+        estados.append(fiable)
+    return tuple(estados)
+
+
+def held_angles(
+    angles: tuple[float, ...], reliable: tuple[bool, ...]
+) -> tuple[float, ...] | None:
+    """Paso 5 (v3): el ángulo de cada frame, sostenido en los no fiables.
+
+    Un frame fiable usa el suyo. Uno no fiable usa el del último fiable
+    anterior; si no hay ninguno antes, el del primero fiable después. `None` si
+    no hay ninguno: la secuencia se rechaza (`PALM_EDGE_ON`).
+    """
+    if not any(reliable):
+        return None
+    primero = angles[reliable.index(True)]
+    salida: list[float] = []
+    actual = primero
+    for angle, fiable in zip(angles, reliable, strict=True):
+        if fiable:
+            actual = angle
+        salida.append(actual)
+    return tuple(salida)
+
+
+def rotate_by(points: Points3, theta: float) -> Points3:
+    """Paso 5: gira los puntos para que el ángulo `theta` quede sobre +Y.
 
     `z` no se modifica. Los senos y cosenos se calculan una sola vez, fuera del
     bucle: recalcularlos por punto daría los mismos bits, pero esto deja claro
     que el ángulo es uno solo para todo el frame.
     """
-    x9, y9, _ = points[LandmarkIndex.MIDDLE_MCP]
-    theta = math.atan2(y9, x9)
     phi = math.pi / 2 - theta
     cos_phi = math.cos(phi)
     sin_phi = math.sin(phi)
@@ -219,7 +306,8 @@ def drop_z(points: Points3) -> Points2:
 def flatten(points: Points2) -> FeatureVector:
     """Paso 7: aplana a ℝ⁴², por índice ascendente y `x` antes que `y`.
 
-    Se conservan las componentes constantes (`p_0 = (0,0)`, `p_9 = (0,1)`):
+    Se conservan las componentes constantes (`p_0 = (0,0)`, y `p_9.x = 0` en los
+    frames fiables del paso 5; desde la v3 `p_9.y = s/m` ya no es constante):
     aportan distancia cero en cualquier métrica y mantener los 21 índices
     alineados con la numeración de MediaPipe elimina una fuente crónica de
     errores off-by-one al depurar y al reimplementar en TypeScript.
@@ -244,98 +332,79 @@ class _FrameGeometry:
     #: Muñeca tras el paso 2, **antes** de trasladar. Es lo que alimenta el canal
     #: de trayectoria del §3.1; tomarla después del paso 3 daría siempre (0, 0).
     wrist: Point2
-    #: s_t del paso 4.
+    #: m_t: la escala del paso 4, el tamaño de palma desde la v3.
     scale: float
     #: Puntos tras el paso 2, sin trasladar ni escalar. Base de la velocidad.
     canonical: Points3
+    #: Tamaño de palma de esos puntos: el divisor de la velocidad (§6.1, v6).
+    palm: float
 
 
-def _frame_geometry(frame: RawFrame) -> _FrameGeometry | InvalidReason:
-    """Aplica los pasos 1 a 7 en el orden exacto del contrato."""
+@dataclass(frozen=True, slots=True)
+class _FrameBase:
+    """Pasos 1 a 4 de un frame: lo que no depende del resto de la secuencia."""
+
+    step_2: Points3
+    step_4: Points3
+    #: m_t, el tamaño de palma: la escala del paso 4 desde la v3.
+    palm: float
+    #: s_t / m_t: qué tan de frente está la palma (1 de frente, ~0 de canto).
+    ratio: float
+
+
+def _frame_base(frame: RawFrame) -> _FrameBase | InvalidReason:
+    """Pasos 1 a 4 en el orden exacto del contrato."""
     step_1 = correct_aspect_and_orientation(frame.points(), frame.aspect_ratio)
     step_2 = canonicalize_handedness(step_1, frame.handedness)
     step_3 = translate_to_origin(step_2)
-    scale = reference_scale(step_3)
-    if scale < MIN_SCALE:
+    palm = palm_size(step_3)
+    if palm < MIN_SCALE:
         return InvalidReason.SCALE_TOO_SMALL
-    step_4 = apply_scale(step_3, scale)
-    step_5 = rotate_to_axis(step_4)
-    step_6 = drop_z(step_5)
-    wrist_x, wrist_y, _ = step_2[LandmarkIndex.WRIST]
-    return _FrameGeometry(
-        features=flatten(step_6),
-        wrist=(wrist_x, wrist_y),
-        scale=scale,
-        canonical=step_2,
+    return _FrameBase(
+        step_2=step_2,
+        step_4=apply_scale(step_3, palm),
+        palm=palm,
+        ratio=reference_scale(step_3) / palm,
     )
 
 
 def _sequence_geometry(
-    sequence: Sequence,
+    sequence: Sequence, config: Config
 ) -> tuple[_FrameGeometry, ...] | ExtractionRejected:
-    geometries: list[_FrameGeometry] = []
+    """Pasos 1 a 7 de cada frame. El 5 mira la secuencia entera (v3)."""
+    bases: list[_FrameBase] = []
     for index, frame in enumerate(sequence.frames):
-        geometry = _frame_geometry(frame)
-        if isinstance(geometry, InvalidReason):
-            return ExtractionRejected(reason=geometry, frame_index=index)
-        geometries.append(geometry)
-    return tuple(geometries)
+        base = _frame_base(frame)
+        if isinstance(base, InvalidReason):
+            return ExtractionRejected(reason=base, frame_index=index)
+        bases.append(base)
 
-
-# --------------------------------------------------------------------------- #
-# §4 — Suavizado temporal, antes del paso 1
-# --------------------------------------------------------------------------- #
-
-
-def smooth_sequence(sequence: Sequence, alpha: float) -> Sequence:
-    """Media móvil exponencial sobre los landmarks crudos (§4).
-
-    `p̃_t = α · p_t + (1 - α) · p̃_{t-1}`, con `p̃_0 = p_0`: la serie arranca en el
-    primer frame observado. El contrato no fijaba la inicialización; se elige
-    ésta porque cualquier otra (arrancar en cero, por ejemplo) inventaría un
-    movimiento desde el origen del encuadre que nadie ejecutó. Queda anotado en
-    `docs/feature-spec.md` §4.
-
-    Con `α = 1.0` la secuencia se devuelve tal cual, sin recorrerla: el suavizado
-    está desactivado por defecto porque emborrona justo los movimientos rápidos
-    que distinguen a las letras dinámicas.
-    """
-    if not 0.0 < alpha <= 1.0:
-        raise ValueError(f"alpha debe estar en (0, 1], no {alpha}")
-    if alpha == 1.0:
-        return sequence
-
-    complement = 1.0 - alpha
-    smoothed: list[RawFrame] = []
-    previous: Points3 | None = None
-    for frame in sequence.frames:
-        points = frame.points()
-        if previous is None:
-            current = points
-        else:
-            current = tuple(
-                (
-                    alpha * x + complement * px,
-                    alpha * y + complement * py,
-                    alpha * z + complement * pz,
-                )
-                for (x, y, z), (px, py, pz) in zip(points, previous, strict=True)
-            )
-        smoothed.append(_with_points(frame, current))
-        previous = current
-    return Sequence(frames=tuple(smoothed))
-
-
-def _with_points(frame: RawFrame, points: Points3) -> RawFrame:
-    """Copia un frame cambiándole los landmarks y conservando los metadatos."""
-    return RawFrame(
-        landmarks=tuple(Landmark(x=x, y=y, z=z) for x, y, z in points),
-        width=frame.width,
-        height=frame.height,
-        handedness=frame.handedness,
-        handedness_score=frame.handedness_score,
-        detection_score=frame.detection_score,
+    fiables = rotation_reliability(
+        tuple(base.ratio for base in bases),
+        config.features.rotation_off_ratio,
+        config.features.rotation_on_ratio,
     )
+    angulos = held_angles(
+        tuple(palm_axis_angle(base.step_4) for base in bases), fiables
+    )
+    if angulos is None:
+        return ExtractionRejected(reason=InvalidReason.PALM_EDGE_ON, frame_index=0)
+
+    geometries: list[_FrameGeometry] = []
+    for base, theta in zip(bases, angulos, strict=True):
+        step_5 = rotate_by(base.step_4, theta)
+        step_6 = drop_z(step_5)
+        wrist_x, wrist_y, _ = base.step_2[LandmarkIndex.WRIST]
+        geometries.append(
+            _FrameGeometry(
+                features=flatten(step_6),
+                wrist=(wrist_x, wrist_y),
+                scale=base.palm,
+                canonical=base.step_2,
+                palm=base.palm,
+            )
+        )
+    return tuple(geometries)
 
 
 # --------------------------------------------------------------------------- #
@@ -395,6 +464,11 @@ def _trajectory_channel(geometries: tuple[_FrameGeometry, ...]) -> TrajectoryCha
 
     El origen en `w_0` la hace invariante a la posición en el encuadre; la
     división por `s̄` la hace invariante a la distancia a la cámara.
+
+    `δ_t = ln(m_t / m_0)` (v4) recupera el eje que τ no ve: la X va hacia la
+    cámara y vuelve, y en el plano su trayectoria es casi un punto. El
+    logaritmo hace simétricos acercarse y alejarse, y el cociente lo hace
+    invariante a la distancia de partida.
     """
     total_scale = 0.0
     for geometry in geometries:
@@ -409,7 +483,9 @@ def _trajectory_channel(geometries: tuple[_FrameGeometry, ...]) -> TrajectoryCha
         )
         for geometry in geometries
     )
-    return TrajectoryChannel(points=points, mean_scale=mean_scale)
+    origin_palm = geometries[0].palm
+    depth = tuple(math.log(geometry.palm / origin_palm) for geometry in geometries)
+    return TrajectoryChannel(points=points, mean_scale=mean_scale, depth=depth)
 
 
 def resample(
@@ -477,9 +553,9 @@ def _dynamic_features(
     trajectory: TrajectoryChannel,
     config: Config,
 ) -> DynamicFeatures | DynamicUnavailable:
-    """`g_t = concat(f_t, w_τ · τ_t) ∈ ℝ⁴⁴`, remuestreado a 24 filas (§3.2-§3.3).
+    """`g_t = concat(f_t, w_τ · τ_t, w_δ · δ_t) ∈ ℝ⁴⁵`, a 24 filas (§3.2-§3.3).
 
-    Se remuestrean por separado el canal de forma y el de trayectoria, y la
+    Se remuestrean por separado el canal de forma, el de trayectoria y δ, y la
     ponderación se aplica **después** de interpolar. Multiplicar antes daría
     resultados distintos bit a bit.
     """
@@ -489,11 +565,15 @@ def _dynamic_features(
 
     shape_rows = resample(tuple(vector.values for vector in frame_vectors))
     trajectory_rows = resample(trajectory.points)
+    depth_rows = resample(tuple((value,) for value in trajectory.depth))
     weight = config.features.trajectory_weight
+    depth_weight = config.features.depth_weight
 
     rows = tuple(
-        (*shape, weight * point[0], weight * point[1])
-        for shape, point in zip(shape_rows, trajectory_rows, strict=True)
+        (*shape, weight * point[0], weight * point[1], depth_weight * depth[0])
+        for shape, point, depth in zip(
+            shape_rows, trajectory_rows, depth_rows, strict=True
+        )
     )
     return DynamicFeatures(rows=rows, source_length=source_length)
 
@@ -528,8 +608,10 @@ def _velocities(geometries: tuple[_FrameGeometry, ...]) -> tuple[float, ...]:
     el desplazamiento de la mano por el encuadre como el cambio de configuración de
     los dedos. Ver el §6 para la consecuencia de eso en las señas dinámicas.
 
-    La escala divisora es la **media del par**, `(s_{t-1} + s_t) / 2`, y no la `s̄`
-    de la ventana. La diferencia importa: con `s̄`, el mismo par de frames da
+    El divisor es el **tamaño de palma** (`palm_size`) desde la
+    `SEGMENTATION_SPEC_VERSION` 6, no la `s` del paso 4, que se colapsa con la
+    palma de canto (ADR 0019). Es la **media del par**, `(m_{t-1} + m_t) / 2`, y
+    no la media de la ventana. La diferencia importa: con `s̄`, el mismo par de frames da
     velocidades distintas según qué otros frames haya en el buffer en ese momento,
     así que una implementación incremental —que es la natural en TypeScript:
     guardar el frame anterior y calcular al llegar el siguiente— no coincidiría con
@@ -538,7 +620,7 @@ def _velocities(geometries: tuple[_FrameGeometry, ...]) -> tuple[float, ...]:
     """
     return tuple(
         mean_displacement(previous.canonical, current.canonical)
-        / ((previous.scale + current.scale) / 2.0)
+        / ((previous.palm + current.palm) / 2.0)
         for previous, current in pairwise(geometries)
     )
 
@@ -564,14 +646,16 @@ def scale_to_pixels(scale: float, frame_height: int) -> float:
 def extract_sequence_features(sequence: Sequence, config: Config) -> ExtractionOutcome:
     """Tubería completa: de `(T, 21, 3)` crudos a todo lo que consume el sistema.
 
-    Orden: suavizado (§4) → pasos 1-7 por frame (§1) → agregación estática (§2) →
-    canal de trayectoria (§3.1) → remuestreo y ponderación (§3.2, §3.3).
+    Orden: pasos 1-7 por frame (§1) → agregación estática (§2) → canal de
+    trayectoria (§3.1) → remuestreo y ponderación (§3.2, §3.3). El filtro del §4
+    no se aplica aquí: actúa sobre el flujo, antes de que exista la secuencia
+    (`lsm.one_euro`, en vivo y en `lsm.preprocessing`).
 
     Devuelve `ExtractionRejected` —no lanza, no devuelve `None`— cuando algún
-    frame tiene escala degenerada, e indica cuál.
+    frame tiene escala degenerada, e indica cuál, o cuando ningún frame tiene la
+    palma lo bastante de frente para fijar la rotación (`PALM_EDGE_ON`, v3).
     """
-    smoothed = smooth_sequence(sequence, config.smoothing.alpha)
-    geometries = _sequence_geometry(smoothed)
+    geometries = _sequence_geometry(sequence, config)
     if isinstance(geometries, ExtractionRejected):
         return geometries
 
@@ -585,6 +669,53 @@ def extract_sequence_features(sequence: Sequence, config: Config) -> ExtractionO
         scales=tuple(geometry.scale for geometry in geometries),
         velocities=_velocities(geometries),
         spec_version=FEATURE_SPEC_VERSION,
+    )
+
+
+def pair_velocity(
+    before: RawFrame,
+    after: RawFrame,
+    config: Config,  # noqa: ARG001 — la firma de la §6.1; el §4 ya no pasa por aquí
+) -> float | None:
+    """La velocidad del §6.1 entre dos frames cualesquiera, sin pasar por el paso 5.
+
+    Los pasos 1 a 3 y el tamaño de palma: exactamente
+    la `velocities[0]` de `extract_sequence_features` sobre el par, pero sin
+    depender de que la rotación sea fiable (v3). Una mano de canto sigue teniendo
+    velocidad aunque su secuencia no se pueda clasificar. `None` si la palma es
+    degenerada en alguno de los dos.
+    """
+    geometria: list[tuple[Points3, float]] = []
+    for frame in (before, after):
+        step_2 = canonicalize_handedness(
+            correct_aspect_and_orientation(frame.points(), frame.aspect_ratio),
+            frame.handedness,
+        )
+        palm = palm_size(step_2)
+        if palm < MIN_SCALE:
+            return None
+        geometria.append((step_2, palm))
+    (a, m_a), (b, m_b) = geometria
+    return mean_displacement(a, b) / ((m_a + m_b) / 2.0)
+
+
+def reference_scales(sequence: Sequence) -> tuple[float, ...]:
+    """La distancia muñeca → nudillo 9 de cada frame, tras los pasos 1 a 3.
+
+    **No entra en las features desde la v3**: la escala del paso 4 es el tamaño
+    de palma. Se conserva para el metadato de distancia a la cámara
+    (`mean_scale_px`), que se calibró con ella (ADR 0020).
+    """
+    return tuple(
+        reference_scale(
+            translate_to_origin(
+                canonicalize_handedness(
+                    correct_aspect_and_orientation(f.points(), f.aspect_ratio),
+                    f.handedness,
+                )
+            )
+        )
+        for f in sequence.frames
     )
 
 

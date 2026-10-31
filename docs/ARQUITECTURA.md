@@ -75,6 +75,7 @@ lsm-translator/
 │   ├── types.py                  # LandmarkFrame, Sequence, Prediction, Handedness
 │   ├── features.py               # normalización y extracción — SIN I/O
 │   ├── segmentation.py           # máquina de estados: cuándo empieza/termina seña
+│   ├── gaps.py                   # huecos cortos del camino dinámico (ADR 0021) — SIN I/O
 │   ├── capture.py                # criterio de aceptación de una muestra — SIN I/O
 │   ├── evaluation.py             # splits, matriz, barrido, contraste — SIN I/O
 │   ├── classifiers/
@@ -84,17 +85,21 @@ lsm-translator/
 │   │   └── registry.py           # selección por configuración
 │   ├── export.py                 # modelo entrenado → JSON portable
 │   ├── spelling.py               # letras → palabras (buffer, espacio, borrado)
+│   ├── signs.py                  # texto → símbolos, lista de pasos, reproductor — SIN I/O
 │   ├── io/
 │   │   ├── camera.py             # OpenCV: única fuente de frames
 │   │   ├── hands.py              # wrapper de MediaPipe, aislado tras interfaz
 │   │   ├── preview.py            # dibujo del preview: landmarks y HUD
 │   │   ├── dataset.py            # lectura/escritura de muestras
-│   │   └── corpus.py             # de dónde salen las muestras y cómo se identifica
+│   │   ├── corpus.py             # de dónde salen las muestras y cómo se identifica
+│   │   ├── signs.py              # manifest en disco, render PNG/GIF, cuadro de la ventana
+│   │   └── fonts/                # DejaVuSans.ttf empaquetada: Aileron no dibuja Ñ ni acentos
 │   └── cli/
 │       ├── capture.py            # recolección de dataset
 │       ├── train.py
 │       ├── evaluate.py           # métricas + matriz de confusión
-│       └── demo.py               # demo en vivo, ambas direcciones
+│       ├── demo.py               # demo en vivo, señas → texto
+│       └── signs.py              # lsm-signs: render / verificar / reproducir
 │
 ├── tests/
 │   ├── fixtures/
@@ -160,8 +165,11 @@ es zurdo.
    muñeca → nudillo del dedo medio (landmark 0 → 9).
 3. Rotar: alinear ese mismo vector con un eje fijo, para tolerar inclinación de
    muñeca.
-4. Canonizar lateralidad: si MediaPipe reporta mano izquierda, espejar en X. Así
-   el dataset no necesita duplicarse por mano.
+4. Canonizar lateralidad: si la mano **declarada** de la sesión es la izquierda,
+   espejar en X. Así el dataset no necesita duplicarse por mano. Hasta la v1 del
+   contrato decidía la etiqueta de MediaPipe cuadro a cuadro; con la palma de lado
+   cambia de opinión a mitad de un trazo, y desde la v2 la mano la declara quien
+   firma (ADR 0017).
 5. Aplanar a vector de 63 valores (o 42 si se descarta la profundidad Z, que en
    MediaPipe es poco confiable — evaluarlo y registrarlo en un ADR).
 
@@ -191,7 +199,12 @@ Detalles a implementar:
 - Cooldown tras emitir, para no repetir la misma letra mientras la mano sigue quieta.
 - Para señas dinámicas: si se detecta movimiento sostenido con un patrón (no ruido),
   la ventana completa se manda al clasificador dinámico en vez de esperar
-  estabilidad.
+  estabilidad. **Especificado en la Fase 5** como el camino
+  `DYNAMIC_CANDIDATE → DYNAMIC_EMIT` (`feature-spec.md` §6.7,
+  `docs/adr/0015-el-camino-dinamico-de-la-segmentacion.md`): misma velocidad
+  del §6, otro umbral, frames móviles acumulados con tolerancia a huecos, y STABLE
+  suspendido mientras dura el trazo para que el freno de un cambio de dirección no
+  se lea como letra estática.
 
 Los umbrales van en un archivo de configuración, no hardcodeados. Se van a ajustar
 mucho durante las pruebas.
@@ -270,6 +283,11 @@ estabilidad nunca se cumplirá mientras se ejecuta una J o una Z, así que el
 enrutamiento estático/dinámico necesitará su propio criterio y probablemente un
 camino distinto por esta máquina. Ver `docs/adr/0004-contrato-de-segmentacion.md`.
 
+Así fue: la v3 del contrato (`feature-spec.md` §6.7) añade DYNAMIC_CANDIDATE y
+DYNAMIC_EMIT. El criterio propio resultó ser la misma velocidad contra otro
+umbral, más **duración**: lo que separa un trazo de un tránsito es cuánto dura el
+movimiento, no qué se mide.
+
 ### 4.3 Estáticas vs dinámicas: dos clasificadores, una interfaz
 
 **Interfaz común (`classifiers/base.py`):**
@@ -299,6 +317,16 @@ tocar nada más. Registrar la decisión en un ADR.
 
 **Enrutamiento:** un `registry.py` decide qué clasificador usar según la energía de
 movimiento de la ventana, o simplemente corre ambos y toma la mayor confianza.
+
+> **Resuelto en la Fase 5, y de ninguna de las dos formas.** La energía de
+> movimiento ya la evaluó la máquina de estados: la ventana llega al registry con
+> su `WindowOrigin` —STABLE o DYNAMIC— y el registry lo obedece en vez de medir
+> otra vez, que sería un segundo criterio capaz de discrepar con el primero sin
+> que nada lo detectara. Correr ambos y tomar la mayor confianza tampoco sirve
+> como regla general: para `L`/`LL`, `R`/`RR`, `N`/`Ñ` e `I`/`J` la mano es la
+> misma y el estático ganaría con confianza alta. Queda solo como red para el
+> caso —que la máquina no produce— de que lleguen las dos rutas a la vez. Ver
+> `src/lsm/classifiers/registry.py` y el ADR 0015.
 
 ### 4.4 Clase de rechazo
 
@@ -336,8 +364,8 @@ Un solo archivo JSON versionado:
 ```json
 {
   "schema_version": 1,
-  "feature_spec_version": 1,
-  "handedness_convention": "SIGNER",
+  "feature_spec_version": 2,
+  "detector_input": "UNMIRRORED",
   "classifier": "static_knn",
   "labels": ["A", "B", "..."],
   "params": { "...": "..." },
@@ -348,8 +376,15 @@ Un solo archivo JSON versionado:
 `feature_spec_version` es obligatorio: si cambia la normalización, los modelos
 viejos deben rechazarse en carga en vez de dar predicciones silenciosamente malas.
 
-`handedness_convention` es obligatorio por el mismo motivo y protege un fallo más
-escurridizo. Dice qué mano nombra el campo `handedness`: la anatómica de quien
+`detector_input` es obligatorio por el mismo motivo y protege un fallo más
+escurridizo: que el cuadro llegue al detector **sin espejar** (`feature-spec.md`
+§0.3). Reemplazó a `handedness_convention` en la v2 del contrato (ADR 0017),
+cuando el espejo del paso 2 dejó de decidirlo la etiqueta de MediaPipe y pasó a
+decidirlo la mano declarada por quien firma. Lo que sigue describe el campo
+anterior y se conserva como historia; el razonamiento —un error sin síntomas que
+solo el rechazo al cargar puede atrapar— es el mismo.
+
+`handedness_convention` (hasta la v1) protegía un fallo escurridizo. Dice qué mano nombra el campo `handedness`: la anatómica de quien
 firma (`SIGNER`, la del proyecto) o la que se ve en la imagen espejada (`IMAGE`,
 que es como MediaPipe decide la lateralidad).
 
@@ -430,6 +465,12 @@ tiene su propio riesgo: **la corrección de los materiales**.
   confunden constantemente en internet) y, si es posible, revisarse con una persona
   usuaria de LSM o un intérprete. Anotar la fuente de cada asset en el manifest.
 
+Resuelto en la Fase 4 (`docs/adr/0014-assets-como-esqueleto-del-dataset-propio.md`):
+los assets son esqueletos renderizados desde `data/raw`, el manifest apunta a la
+muestra de origen y a la página del diccionario, y el reproductor muestra siempre
+la descripción del glosario junto al dibujo. `signs.py` es puro; el reloj entra
+por ticks como en `telemetry.py`.
+
 ### 4.11 Ética, privacidad y validación
 
 - El procesamiento ocurre en el dispositivo. Ningún frame sale a un servidor.
@@ -451,7 +492,7 @@ tiene su propio riesgo: **la corrección de los materiales**.
 | 1 | `capture.py` + dataset de 1 persona, letras estáticas | ≥100 muestras por letra estática con metadatos |
 | 2 | `static_knn` + `train`/`evaluate` + matriz de confusión | ≥90% con validación leave-one-signer-out |
 | 3 | `segmentation.py` + `demo.py` (señas → texto en vivo) | deletrear una palabra de 5 letras sin errores de segmentación |
-| 4 | Dirección texto → señas + assets verificados | 27 letras con asset y fuente documentada |
+| 4 | Dirección texto → señas + assets verificados | 29 letras (26 sin CH, más Ñ, LL y RR) con asset y fuente documentada |
 | 5 | `dynamic_dtw` + señas con movimiento | letras dinámicas reconocidas en vivo |
 | 6 | Dataset multi-persona, ajuste de umbrales | métricas estables entre firmantes |
 | 7 | Web app (MediaPipe JS) + paridad de features | test de golden vectors pasa en TS; funciona en celular |

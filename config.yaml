@@ -28,8 +28,31 @@ features:
   # (42). Con w_τ = 0 las letras dinámicas se vuelven indistinguibles de sus
   # equivalentes estáticas: J colapsa sobre I. Subirlo hace que el trazo domine
   # sobre la configuración de los dedos.
-  # 4.0 es un punto de partida razonado, no medido. Ajustar con datos reales.
-  trajectory_weight: 4.0
+  # MEDIDO en la Fase 5 (ADR 0016), barrido w_τ × band_radius con
+  # leave-one-signer-out sobre s01-s03: 1.0 da el mejor accuracy del DTW
+  # (0.801 contra 0.738 con el 4.0 de partida) y sube la Z de 0.85 a 0.98.
+  # Por encima de 2 empeora todo. Solo afecta al clasificador dinámico: el
+  # estático no consume el canal de trayectoria (inerte por construcción).
+  #
+  # Los golden vectors se regeneraron con este valor (solo cambian sus
+  # dynamic_rows, y el peso viaja declarado en su bloque config): la fórmula del
+  # §3.3 no cambió, así que FEATURE_SPEC_VERSION tampoco. El modelo dinámico
+  # exporta el peso con el que se entrenó, y el navegador tiene que usar ese.
+  trajectory_weight: 1.0
+
+  # (FEATURE_SPEC 4, ADR 0034) Peso de δ = ln(palma_t / palma_0), la profundidad
+  # relativa: la componente 45 de g_t. La X nueva va hacia la cámara y vuelve, y
+  # sin δ su trayectoria es casi plana. 0 apaga el canal (misma forma de g_t).
+  depth_weight: 1.0
+
+  # (FEATURE_SPEC 3, ADR 0020) Paso 5 con la palma de canto. Un frame deja de
+  # ser fiable para la rotación cuando s/palma baja de off y vuelve a serlo al
+  # subir a on; mientras no es fiable, se sostiene el ángulo del último fiable.
+  # Con histéresis: con un corte único en 0.5, X, Q y Ñ cambiaban de estado
+  # 506, 209 y 145 veces en el dataset; con 0.45/0.6, 234, 109 y 51. Ninguna
+  # estática baja de 0.702.
+  rotation_off_ratio: 0.45
+  rotation_on_ratio: 0.6
 
 # Clasificador de letras estáticas por centroides (ARQUITECTURA.md §4.3).
 #
@@ -87,13 +110,50 @@ static_knn:
   # equivocado. 0.6 rechaza el 5.7% y aún deja 0.9261, por encima del criterio.
   min_margin: 0.6
 
-# Suavizado temporal opcional sobre landmarks crudos (feature-spec.md §4).
+# Filtro One Euro sobre los landmarks crudos (feature-spec.md §4, ADR 0028).
+# Sustituye a la media exponencial de α fijo. Va tras la plausibilidad y el
+# relleno de huecos y antes del paso 1; usa el tiempo real entre cuadros. Los
+# modelos exportan estos valores y la implementación web tiene que usar los
+# mismos. Calibración: `lsm-medir one-euro`.
 smoothing:
-  # α = 1.0 desactiva el suavizado (cada frame se usa tal cual). Valores menores
-  # reducen el jitter de MediaPipe a costa de latencia y de emborronar los
-  # movimientos rápidos, lo que perjudica justo a las letras con movimiento.
-  # Si se activa aquí, hay que activarlo idénticamente en la implementación web.
-  alpha: 1.0
+  # Interruptor, para medir el componente por separado (ablación).
+  # CANDIDATO (0.5, 1, 2), fijado el 2026-09-29 (ADR 0028, «Candidato»): el único
+  # componente del bloque que mejora los intentos en vivo (X, Ñ, Q). No cumple
+  # a la vez los dos criterios del barrido; cuesta retraso en la J. Los modelos
+  # tienen que entrenarse con estos mismos valores: la demo rechaza otros.
+  enabled: true
+  # Frecuencia de corte con la mano quieta, en Hz: cuánto temblor se quita.
+  min_cutoff: 0.5
+  # Cuánto se abre el filtro por cada palma por segundo de velocidad.
+  beta: 1.0
+  # Frecuencia de corte de la derivada, en Hz.
+  d_cutoff: 2.0
+
+# Filtro de plausibilidad anatómica (feature-spec.md §0.4, ADR 0027). Un cuadro
+# físicamente imposible no se corrige: se marca inválido (IMPLAUSIBLE) y lo
+# resuelve el relleno de huecos, como un cuadro sin mano. Umbrales medidos en el
+# Paso 1 (ADR 0026, `lsm-medir tolerancia`); fracción invalidada por letra con
+# `lsm-medir plausibilidad` (≤ 1.75% en todas).
+plausibility:
+  # Interruptor para medir el componente por separado (ablación).
+  enabled: true
+  # |largo 3D − mediana de los últimos cuadros aceptados| máximo de un hueso, en
+  # palmas 3D. En grabaciones limpias ningún cuadro pasa de 0.45 (p99.9 de la X
+  # nueva: 0.41); en los diagnósticos lo pasan el 0.8% de X y el 0.9% de K.
+  bone_max_deviation: 0.45
+  # Cuadros aceptados de la mediana de referencia (con los que se midió).
+  bone_reference_frames: 15
+  # Elevación dorsal máxima de la falange proximal, en grados. null: DESACTIVADA.
+  # Poses limpias dan hasta +83° (Q) y +84° (reposo de la J) por la z de MediaPipe
+  # con la palma de canto; cualquier umbral útil tiraría poses buenas.
+  max_mcp_dorsal_deg: null
+  # Salto máximo del centro de la palma desde el último aceptado, en palmas por
+  # segundo. Limpio: máximo 21. Diagnósticos: meseta de saltos rotos entre 25 y 100.
+  max_palm_speed_per_s: 30.0
+  # Racha de rechazos tras la que la referencia se reinicia: la forma cambió de
+  # verdad. El 84% de las rachas por hueso dura ≤ 3 cuadros; la cola, persistente.
+  # Con 200 quedaban 19 dinámicas del dataset ilegibles (17 K); con 100, ninguna.
+  reset_after_ms: 100.0
 
 # Clasificador dinámico (feature-spec.md §3.2 y §3.4).
 dtw:
@@ -104,6 +164,25 @@ dtw:
   # secuencia se rechaza: estirar 2 frames a 24 inventa una trayectoria que nadie
   # ejecutó.
   min_source_frames: 4
+  # Costo DTW normalizado máximo contra la plantilla más cercana para aceptar
+  # la letra. Por encima, UNKNOWN: DTW siempre encuentra una plantilla menos
+  # lejana, y sin esta puerta un movimiento cualquiera se forzaría a la más
+  # cercana. Depende de features.trajectory_weight: medido con w_τ = 1.0.
+  #
+  # MEDIDO (ADR 0016): p99 de d₁ de los aciertos leave-one-signer-out. Es una
+  # puerta GRUESA y a propósito: la distancia no separa estáticas de dinámicas
+  # (las estáticas grabadas dan d₁ p99 = 3.35, dentro del rango de los
+  # aciertos), así que apretarla solo perdería letras buenas. Lo que filtra de
+  # verdad es la segmentación —solo el 5.9% de las estáticas llega al camino
+  # dinámico— y el margen: con segmentation.min_confidence = 0.6 pasan el 53%
+  # de los aciertos y el 0.8% de los fallos.
+  max_distance: 6.0
+  # (ADR 0035) Plantillas por (letra, firmante): 1 = el medoide; k > 1 = los
+  # k-medoides; 0 = todas las muestras. Con 3: LOSO 0.907 -> 0.956 y emisiones
+  # erróneas 0.8% -> 0.2%, a 37 ms por trazo. Con varias plantillas, las
+  # grabaciones nuevas de una persona cuentan como otra forma válida de la
+  # letra en vez de diluirse en un único medoide.
+  templates_per_signer: 3
 
 # Máquina de estados de segmentación (ARQUITECTURA.md §4.2).
 #
@@ -133,7 +212,22 @@ segmentation:
   # unidades de mano por frame (definida en `docs/feature-spec.md` §6). Es
   # invariante a la distancia a la cámara: 0.02 significa "cada landmark se movió
   # menos del 2% del largo muñeca-nudillo entre frame y frame".
-  velocity_threshold: 0.02
+  # (v5, ADR 0017) EN UNIDADES DE MANO POR SEGUNDO, medida contra el cuadro de
+  # hace velocity_window_ms. 0.55 sale de la prueba de reposo del 2026-09-28:
+  # p95 de la mano quieta 0.33 (inicio de la J) y 0.52 (estática); justo por
+  # encima del mayor. Por pares de cuadros (v4, 0.6) la J quieta lo superaba en
+  # dos de cada tres cuadros a 28 fps.
+  velocity_threshold_per_s: 0.55
+
+  # (v5) La velocidad se mide entre el cuadro actual y el de hace esto, en ms,
+  # dividida entre el tiempo transcurrido: el temblor por cuadro de MediaPipe
+  # pesa lo mismo a cualquier tasa. No puede exceder buffer_ms.
+  velocity_window_ms: 100.0
+
+  # (v6) La ventana de la velocidad con la que se CIERRA un trazo: dentro de
+  # DYNAMIC_CANDIDATE, el reposo de motion_confirm_low_ms se mide contra el
+  # cuadro de hace esto. Con 100 ms la X quieta no cerraba nunca (ADR 0019).
+  closing_window_ms: 150.0
 
   # Cuánta quietud continuada hace falta para pasar de TRACKING a STABLE.
   # Subirlo reduce emisiones espurias durante el viaje de una letra a otra;
@@ -196,6 +290,83 @@ segmentation:
   # Ausencia de mano continuada que lleva de vuelta a IDLE.
   missing_to_idle_ms: 267.0
 
+  # --- Camino dinámico (docs/feature-spec.md §6.7, ADR 0015) ---------------
+  #
+  # Una letra dinámica nunca se estabiliza: el movimiento ES la seña. Estos
+  # cuatro umbrales definen el otro camino por la máquina, el que acumula el
+  # trazo mientras hay movimiento sostenido y lo entrega al clasificador
+  # dinámico cuando la mano se detiene. Mientras dura, STABLE queda suspendido:
+  # es lo que evita que el freno de un cambio de dirección de la Z se lea como
+  # letra estática.
+  #
+  # MEDIDOS sobre v_t de las 3586 muestras de s01-s03 (ADR 0015): con estos
+  # valores el 5.9% de las estáticas grabadas entraría a candidato por temblor
+  # —y el DTW las rechaza— y el 0.6% de las dinámicas se partiría (Z 1%, J 0%).
+  #
+  # Velocidad del §6.1 por encima de la cual un frame cuenta como movimiento.
+  # Por frame, igual que velocity_threshold, y con su misma deuda: depende de
+  # la tasa. Debe ser >= velocity_threshold (se valida). El p90 de v_t en las
+  # estáticas grabadas es 0.027: por debajo de 0.025 el temblor de una mano
+  # quieta empieza a contar como trazo.
+  # (v4) Por segundo. Era 0.025 por cuadro medido sobre el dataset a 30 fps:
+  # 0.025 × 30 = 0.75.
+  # (v5) PROVISIONAL, 0.60: con la velocidad contra la ventana, 0.75 partía 68
+  # trazos del replay; 0.60 con motion_confirm_low_ms 667 deja 620 de 622. El
+  # replay mide grabaciones a ~16 fps con cuadros casi repetidos: la referencia
+  # final es el diagnóstico en vivo (ADR 0017).
+  motion_threshold_per_s: 0.60
+
+  # Frames de movimiento que una racha tiene que acumular para volverse
+  # candidato. Cuenta frames móviles, NO consecutivos: la cámara duplica
+  # cuadros y en pleno trazo v_t alterna alto y casi cero.
+  motion_min_ms: 333.0
+
+  # Reposo continuado que cierra el trazo y lo manda al clasificador. Más
+  # largo que el freno de un cambio de dirección (hasta ~300 ms en la Z
+  # grabada) y >= stable_ms (se valida). Es también la latencia de una letra
+  # dinámica: sale este tiempo después de que la mano se detiene.
+  # (v5) PROVISIONAL, 667 (era 400): ver motion_threshold_per_s. Si en vivo la
+  # K no se parte, se propone bajarlo hacia 400.
+  motion_confirm_low_ms: 667.0
+
+  # (v6) Tras un trazo DYNAMIC_TOO_LONG, a lo sumo este tiempo antes de que pueda
+  # nacer otro, aunque la mano no haya reposado. PROVISIONAL (ADR 0019).
+  motion_exhausted_ms: 1000.0
+
+  # (Bloque 2, ADR 0021; Paso 4, ADR 0029) Hueco más largo que la máquina
+  # sostiene y rellena interpolando los landmarks crudos, según el estado en que
+  # empieza. MEDIDOS (ADR 0026): en el trazo y en TRACKING, cada 50 ms más
+  # recupera 4–8 puntos hasta 200 ms y 0–3 después (con 200 se rellenan el 64% de
+  # los huecos de la X, el 61% de la Ñ y el 51% de la Q). En la pose sostenida
+  # los huecos llegan al 31–36% a 100 ms y luego la distribución queda plana.
+  # tracking y stable a 0 no sostienen nada (la máquina de antes del Paso 4).
+  dynamic_max_gap_ms: 200.0
+  tracking_max_gap_ms: 200.0
+  stable_max_gap_ms: 100.0
+
+  # Si más de esta fracción del trazo, de la ventana estable o de la muestra es
+  # interpolada, el trazo se rechaza y la ventana estable espera a crecer.
+  dynamic_max_interpolated_fraction: 0.25
+
+  # (ADR 0033) Tras un trazo rechazado por margen cuya letra más cercana era D,
+  # la estática de su pose final no se emite hasta que la mano vuelva a moverse:
+  # la J rechazada acaba en la mano de la I, y es preferible no escribir nada a
+  # escribir I. Solo esa letra: las demás salen como siempre. Mapa del ADR 0022
+  # (Z -> L fuera hasta que LL tenga plantilla). {} apaga el cerrojo.
+  rejected_stroke_final_poses:
+    J: I
+    K: P
+    ENIE: "N"
+  # (ADR 0033) ...y solo si el trazo rechazado duró al menos esto. Acomodar la
+  # mano en N dura 550-850 ms y el DTW lo lee como una Ñ dudosa; las dinámicas
+  # reales rechazadas duran más. 0: tras cualquier trazo rechazado por margen.
+  final_pose_lock_min_stroke_ms: 1000.0
+
+  # Candidato que dura más que esto se descarta sin clasificar. Las muestras
+  # grabadas duran 3 s de trazo continuo (tope de captura), así que el límite
+  # va por encima.
+  motion_max_ms: 4000.0
+
 # Detector de manos: los knobs que MediaPipe consume antes de que exista un
 # frame de landmarks (src/lsm/io/hands.py). No van en `segmentation` porque la
 # máquina de estados decide qué hacer con los frames ya detectados, no cómo
@@ -241,6 +412,26 @@ hands:
   # `lsm-capture calibrar` lo verifica y lo registra, y `grabar` no arranca sin
   # ese registro. Cambiar este valor invalida las calibraciones anteriores.
   mediapipe_reports_mirrored_handedness: false
+  #
+  # DESDE EL ADR 0017 la etiqueta de MediaPipe ya NO decide el espejo del paso 2:
+  # lo decide la mano DECLARADA al abrir la sesión (`--mano`). El interruptor de
+  # arriba solo afecta a la etiqueta que se guarda para diagnóstico. Lo que
+  # `lsm-capture calibrar` comprueba ahora es que el cuadro llega al detector
+  # sin espejar.
+
+  # Aviso «¿cambiaste de mano?»: MediaPipe contradice a la mano declarada con
+  # score >= mismatch_min_score durante mismatch_ms seguidos con la mano quieta.
+  # Solo avisa; nunca cambia la mano declarada. Puntos de partida, no medidos:
+  # en el diagnóstico del ADR 0017 los cambios espurios de etiqueta a mitad de
+  # trazo tenían score mínimo mediano 0.72 y las etiquetas estables 0.99.
+  mismatch_min_score: 0.9
+  mismatch_ms: 1500.0
+
+  # Marcas de tiempo reales para MediaPipe (modo VIDEO) en vez del contador de
+  # 1000/camera_fps ms por cuadro. Con los repetidos descartados el intervalo
+  # real es ~65 ms; con el nominal de 33 ms el rastreador perdía la mano en los
+  # trazos rápidos (huecos de mediana 15 cuadros, ADR 0017). false = contador.
+  real_timestamps: true
 
 # Recolección de dataset (src/lsm/cli/capture.py, ARQUITECTURA.md §4.7).
 capture:
@@ -254,6 +445,35 @@ capture:
   # Cuadros por segundo pedidos a la cámara. Además fija el paso de los
   # timestamps que consume el modo VIDEO de MediaPipe.
   camera_fps: 30
+
+  # Formato de video pedido (código de cuatro letras: MJPG, YUY2…), o null para
+  # el del driver. Fase 5.1, Bloque 1: con el del driver la webcam de referencia
+  # entrega 16.4 fps reales, con luz y sin ella (ADR 0017). Se fija tras medir
+  # con `lsm-demo medir-camara`; hasta entonces, el de siempre.
+  fourcc: null
+
+  # Exposición manual (CAP_PROP_EXPOSURE), o null para la automática. Con la
+  # automática la webcam de referencia no pasa de ~16.6 fps nuevos (ADR 0017).
+  # En Windows suele ser log2 de segundos: -6 ≈ 1/64 s. Se fija tras
+  # `lsm-demo medir-camara --exposicion`.
+  # Fijada en -5 el 2026-09-28: con luz de día todas las exposiciones dieron
+  # ~28 fps nuevos y -5 es la más clara (luminancia 0.29). La lectura de vuelta
+  # del driver dijo -5 en todas las filas: no sirve para confirmarlo.
+  exposure: -5.0
+
+  # API de captura de OpenCV: auto, MSMF, DSHOW (Windows) o V4L2. En Windows
+  # DSHOW suele ser la única que entrega MJPG a 30 fps.
+  backend: auto
+
+  # Descartar antes de MediaPipe los cuadros que repiten exactamente al
+  # anterior (el 44.5% en la webcam de referencia, ADR 0017), hasta
+  # max_consecutive_duplicates seguidos.
+  drop_duplicate_frames: true
+  max_consecutive_duplicates: 10
+
+  # Ancho de la miniatura en grises con la que se reconoce un cuadro repetido.
+  # Los repetidos dan diferencia exactamente 0; los reales, mediana 0.0015.
+  duplicate_thumbnail_px: 32
 
   # Espejar el preview, que es lo que espera quien se ve en pantalla. SOLO afecta
   # a lo que se dibuja: el frame que recibe el detector nunca va espejado
@@ -269,7 +489,11 @@ capture:
   # no puede bajar de dtw.min_source_frames, que config.py valida—; el máximo
   # impide que una grabación olvidada crezca sin fin.
   dynamic_min_frames: 12
-  dynamic_max_frames: 90
+  # (Bloque 4, ADR 0023) Tope de una grabación dinámica, en ms: desde que se
+  # arma, la máquina de estados tiene este tiempo para entregar el trazo
+  # cerrado; si no, la muestra se RECHAZA. Antes era un tope en cuadros que
+  # congelaba la grabación y guardaba trazos truncados.
+  dynamic_max_ms: 6000.0
 
   # Longitud de arco mínima de la trayectoria (feature-spec.md §3.1) para aceptar
   # una muestra DINÁMICA, en unidades de mano.
@@ -299,6 +523,11 @@ capture:
   # pantalla: al alcanzarla no se bloquea nada. ARQUITECTURA.md §4.7 pide ~20 por
   # letra, 2 sesiones por persona, 3 personas.
   target_samples_per_label: 20
+
+  # Cuadros seguidos con la mano levantada del lado correcto que exige
+  # `lsm-capture calibrar` antes de dejar confirmar que la entrada no va
+  # espejada. Medio segundo largo: suficiente para que no sea un cuadro suelto.
+  calibration_frames: 15
 
 # Instrumentación de la tasa de cuadros (src/lsm/telemetry.py).
 #
@@ -332,6 +561,14 @@ telemetry:
   # 1800 cuadros son los 90 peores— y corto para repetirlo tras cada ajuste.
   benchmark_seconds: 60.0
 
+  # Cuadros que se descartan al abrir la cámara antes de medir la tasa que
+  # convierte los umbrales en ms a cuadros. En el ADR 0017 la tasa congelada al
+  # arrancar fue 18.4 fps y la sesión corrió a 29.5.
+  warmup_discard_frames: 30
+
+  # Segundos que `lsm-demo medir-camara` mide cada configuración de cámara.
+  camera_probe_seconds: 8.0
+
 # Acumulación de letras en palabras (ARQUITECTURA.md §4.2, docs/adr/0012-...).
 spelling:
   # Ausencia de mano que cierra la palabra en curso y empieza otra. Un segundo,
@@ -345,3 +582,87 @@ spelling:
   # config.py valida que supere a segmentation.missing_to_idle_ms. Si no, un
   # parpadeo del detector partiría una palabra en dos.
   space_after_absent_ms: 1000.0
+
+# Dirección texto → señas (src/lsm/signs.py, docs/adr/0014-assets-como-esqueleto-del-dataset-propio.md).
+#
+# Aquí no hay clasificador: hay tiempos. Todos en milisegundos a velocidad 1.0;
+# el reproductor los multiplica por la velocidad elegida con + y -.
+signs:
+  # Cuánto se sostiene en pantalla una letra estática.
+  static_hold_ms: 1500.0
+
+  # Vueltas completas del GIF de una dinámica. La duración del paso es
+  # duracion_ms del manifest por este número. Con 2 vueltas y render_fps a 12
+  # una letra dinámica tardaba 15 s; con 1 vuelta son ~5 s.
+  dynamic_loops: 1
+
+  # Pausa entre palabras: lo que ocupa un espacio del texto.
+  word_gap_ms: 800.0
+
+  # Cuadros por segundo del GIF al renderizar. Fija duracion_ms de cada
+  # dinámica en el manifest: round(1000 * frames / render_fps). 18, no 12: es
+  # la tasa medida en la Fase 3 (17.8 fps, ver ADR 0013), para que el GIF
+  # reproduzca el trazo a la velocidad real de la grabación.
+  render_fps: 18
+
+  # Lado del lienzo cuadrado de cada asset, en píxeles, y aire alrededor de la
+  # mano como fracción del lienzo por cada lado.
+  canvas_px: 320
+  canvas_margin: 0.12
+
+  # Límites y paso de la velocidad de reproducción. config.py valida que
+  # speed_min < speed_max.
+  speed_min: 0.25
+  speed_max: 4.0
+  speed_step: 0.25
+
+  # Espera de waitKey en cada vuelta del bucle de la ventana. No es el dt del
+  # reproductor —ese se mide con el reloj—, solo cada cuánto se lee el teclado.
+  tick_ms: 33
+
+# Qué muestras grabadas entran al entrenamiento y a la evaluación (io/corpus.py).
+corpus:
+  # Letra → instante (ISO-8601 con zona) desde el que valen sus muestras. Las
+  # de timestamp anterior quedan fuera al cargar, sin borrarse, y la
+  # procedencia las cuenta por letra y firmante (excluded_by_date_detail). Es
+  # para cuando cambia la definición de una letra: lo grabado con la anterior
+  # es otra seña. Por hora, no por fecha: la de la X cambió a media mañana.
+  #
+  # X: definición final el 2026-09-29 a las 11:35 (glosario): mano de frente,
+  # desplazamiento hacia la cámara y de regreso. Las X de esa mañana se
+  # grabaron de perfil, con la anterior. Todas las X del dataset son anteriores:
+  # 166 (s01 61, s02 62, s03 43), de las que 101 ya excluía truncadas.json; esta
+  # regla saca las 65 restantes (s01 23, s02 33, s03 9) y no queda ninguna X
+  # para entrenar hasta grabarla de nuevo. Su movimiento solo se ve como cambio de
+  # escala, así que hasta el canal δ el DTW apenas lo distingue.
+  exclude_before:
+    X: "2026-09-29T11:35:00-06:00"
+
+# Diagnóstico de pérdidas de tracking (src/lsm/tracking_diagnostics.py, Fase 5.1).
+#
+# No cambia nada de la tubería: solo cómo se mide una sesión de
+# `lsm-demo diagnosticar` o `lsm-demo --diagnostico`. Los parámetros del
+# detector que se diagnostican son los de la sección `hands`, y cada reporte
+# los registra en sus metadatos.
+diagnostics:
+  # Cuánto antes de entrar a DYNAMIC_CANDIDATE cuenta como «dentro del trazo».
+  # El candidato nace tras motion_min_ms de movimiento; lo que se pierde al
+  # principio del trazo cae antes y no debe contarse como mano quieta.
+  pre_candidate_ms: 300.0
+
+  # Repeticiones por letra dinámica en la sesión guiada.
+  repetitions_per_letter: 10
+
+  # Prueba de reposo: cada postura (estática, K, X, Q) dura esto, en ms.
+  rest_ms: 10000.0
+
+  # La prueba de reposo mide además la velocidad con estas ventanas, en ms, y
+  # con dos juegos de puntos: los 21 y los estables de abajo (ADR 0019).
+  rest_windows_ms: [100.0, 150.0, 200.0]
+
+  # Puntos estables: muñeca y nudillos.
+  stable_landmarks: [0, 5, 9, 13, 17]
+
+  # Lo que se descarta al principio de cada postura de reposo, en ms: la mano
+  # todavía se está acomodando tras pulsar ESPACIO.
+  rest_settle_ms: 1000.0

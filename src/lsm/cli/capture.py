@@ -12,6 +12,10 @@ Cuatro subcomandos:
   `--guardar-video` no hace nada.
 - `verificar` — relee el dataset, re-deriva las features y comprueba que salen
   idénticas a las del momento de grabar. No necesita cámara.
+- `marcar-truncadas` — excluye sin borrar las dinámicas anteriores al Bloque 4
+  que acaban en movimiento (ADR 0023).
+- `rechazados` — vuelve a segmentar los intentos dinámicos que `grabar` rechazó
+  y guardó en `rechazados/`, con la configuración de hoy (ADR 0024).
 
 **Los tres bloqueos de `grabar` son rechazos, no avisos.** Un aviso en una
 terminal, antes de cuarenta minutos de grabación con otra persona delante, no lo
@@ -36,6 +40,9 @@ from __future__ import annotations
 
 import argparse
 import math
+import time
+from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -45,13 +52,23 @@ from lsm.capture import (
     FrameBuffer,
     Rejection,
     WindowQuality,
+    delimit_dynamic_stroke,
     evaluate_window,
     explain,
+    final_velocity,
+    is_truncated,
+    maximum_frames,
     minimum_frames,
+    resegment_attempt,
 )
-from lsm.cli import MENSAJE_SIN_EXTRAS
+from lsm.cli import AYUDA_MANO, MANOS, MENSAJE_SIN_EXTRAS
 from lsm.config import Config, load_config
-from lsm.features import ExtractionRejected, extract_sequence_features
+from lsm.features import (
+    FEATURE_SPEC_VERSION,
+    ExtractionRejected,
+    extract_sequence_features,
+)
+from lsm.hand_check import HandMismatchWatcher, input_looks_unmirrored
 from lsm.io.calibration import (
     Calibration,
     CalibrationError,
@@ -62,29 +79,36 @@ from lsm.io.calibration import (
 )
 from lsm.io.camera import Camera, CameraError, VideoRecorder
 from lsm.io.dataset import (
+    REJECTED_DIRNAME,
     Consent,
     DatasetError,
+    RejectedAttempt,
     SampleMetadata,
     StoredSample,
     check_identifier,
     count_samples,
+    iter_rejected_attempt_paths,
     iter_sample_paths,
     label_dir,
     may_store_video,
     next_sample_index,
     now,
+    read_rejected_attempt,
     read_sample,
     save_consent,
     trial_root,
+    write_rejected_attempt,
     write_sample,
+    write_truncated_manifest,
 )
 from lsm.io.glossary import DEFAULT_GLOSSARY, is_validated
 from lsm.io.hands import HandDetector, build_detector
 from lsm.io.preview import HudState, draw_hud, draw_landmarks
+from lsm.preprocessing import Preprocessing, preprocessing_record
 from lsm.types import (
-    HANDEDNESS_CONVENTION,
     Distance,
     FrameSlot,
+    Handedness,
     LightDirection,
     LightLevel,
     RawFrame,
@@ -225,7 +249,8 @@ def _cmd_grabar(args: argparse.Namespace) -> int:
 
     letras = _resolver_letras(args.letras)
     guarda_video = _resolver_video(raiz, signer_id, pedido=args.guardar_video)
-    detector = build_detector(config)
+    mano = MANOS[args.mano]
+    detector = build_detector(config, declared_hand=mano)
 
     sesion = _Sesion(
         letras=letras,
@@ -239,11 +264,7 @@ def _cmd_grabar(args: argparse.Namespace) -> int:
             # La calibración se exige con la cámara ya abierta —hace falta su
             # identificador, y ese depende de la resolución que entregue de
             # verdad— pero antes de cargar el modelo y de grabar un solo frame.
-            calibracion = require_calibration(
-                raiz,
-                _clave_de_camara(camera),
-                swap_handedness=config.hands.mediapipe_reports_mirrored_handedness,
-            )
+            calibracion = require_calibration(raiz, _clave_de_camara(camera))
             modo = "PRUEBA (no entra al dataset)" if es_prueba else "formal"
             video = "SÍ (con consentimiento registrado)" if guarda_video else "no"
             print(
@@ -251,6 +272,7 @@ def _cmd_grabar(args: argparse.Namespace) -> int:
                 f"meta {config.capture.target_samples_per_label} por letra\n"
                 f"Modo: {modo} · destino {destino}\n"
                 f"Video: {video}\n"
+                f"Mano declarada: {args.mano} ({mano.value})\n"
                 f"Calibrada el {calibracion.fecha:%Y-%m-%d} ({calibracion.camera})"
             )
             with detector:
@@ -264,6 +286,11 @@ def _cmd_grabar(args: argparse.Namespace) -> int:
                     session_id=session_id,
                     condiciones=_condiciones(args),
                     guarda_video=guarda_video,
+                    vigia=HandMismatchWatcher(
+                        config=config,
+                        declared=mano,
+                        fps=float(config.capture.camera_fps),
+                    ),
                 )
     except ImportError as error:
         print(MENSAJE_SIN_EXTRAS.format(modulo=error.name))
@@ -294,6 +321,7 @@ def _bucle(
     session_id: str,
     condiciones: Condiciones,
     guarda_video: bool,
+    vigia: HandMismatchWatcher,
 ) -> None:
     """El bucle de captura. Un cuadro por vuelta."""
     import cv2
@@ -305,13 +333,18 @@ def _bucle(
     # cuadros que la ventana estática, y recortar aquí dejaría el video de una J
     # empezando a media seña.
     cuadros_maximos = max(
-        config.capture.static_frames, config.capture.dynamic_max_frames
+        config.capture.static_frames,
+        maximum_frames(SampleKind.DYNAMIC, config) or 0,
     )
     imagenes: list[Any] = []
     ventana = "captura LSM"
+    # La tasa real, para que la máquina de estados que delimita las dinámicas
+    # convierta sus umbrales como en la demo (Bloque 4).
+    marcas: deque[float] = deque(maxlen=31)
 
     while True:
         frame = camera.read()
+        marcas.append(time.perf_counter())
         slot = detector.detect(frame.rgb)
         buffer.push(slot, frame.mean_luminance)
 
@@ -319,20 +352,11 @@ def _bucle(
             imagenes.append(frame.bgr.copy())
             del imagenes[: max(0, len(imagenes) - cuadros_maximos)]
 
-        # Se deja de acumular en el tope en vez de seguir creciendo: una grabación
-        # olvidada llegaría a `TOO_MANY_FRAMES` y ya no se podría guardar, así que
-        # congelarla deja la muestra utilizable en vez de obligar a repetirla. El
-        # mensaje avisa de que lo que venga después ya no entra.
-        tope_dinamico = config.capture.dynamic_max_frames
-        if sesion.grabando is not None and len(sesion.grabando) < tope_dinamico:
-            sesion.grabando.append(
-                BufferedFrame(slot=slot, luminance=frame.mean_luminance)
-            )
-            if len(sesion.grabando) >= tope_dinamico:
-                sesion.mensaje = "tope de frames alcanzado: ESPACIO para guardar"
-
         quality = _calidad(buffer, sesion, config)
-        lienzo = _dibujar(frame.bgr, slot, quality, sesion, config, guarda_video)
+        aviso_mano = vigia.observe(slot)
+        lienzo = _dibujar(
+            frame.bgr, slot, quality, sesion, config, guarda_video, aviso_mano
+        )
         cv2.imshow(ventana, lienzo)
 
         tecla = cv2.waitKey(1) & 0xFF
@@ -353,6 +377,26 @@ def _bucle(
         elif tecla in _REHACER:
             sesion.grabando = None
             sesion.mensaje = "grabación descartada"
+        elif tecla in _GUARDAR and sesion.kind is SampleKind.DYNAMIC:
+            seguir = _grabar_dinamica(
+                camera=camera,
+                detector=detector,
+                config=config,
+                sesion=sesion,
+                vigia=vigia,
+                ventana=ventana,
+                guarda_video=guarda_video,
+                imagenes=imagenes,
+                cuadros_maximos=cuadros_maximos,
+                fps=_tasa(marcas, config),
+                raiz=raiz,
+                signer_id=signer_id,
+                session_id=session_id,
+                condiciones=condiciones,
+            )
+            buffer.clear()
+            if not seguir:
+                break
         elif tecla in _GUARDAR:
             _al_pulsar_guardar(
                 sesion=sesion,
@@ -376,8 +420,6 @@ def _calidad(buffer: FrameBuffer, sesion: _Sesion, config: Config) -> WindowQual
     que saldría de pulsar la tecla en este instante, que es la información que
     quien graba necesita antes de pulsarla.
     """
-    if sesion.grabando is not None:
-        return evaluate_window(tuple(sesion.grabando), SampleKind.DYNAMIC, config)
     return evaluate_window(
         buffer.tail(minimum_frames(sesion.kind, config)), sesion.kind, config
     )
@@ -395,22 +437,12 @@ def _al_pulsar_guardar(
     condiciones: Condiciones,
     camera_fps: int,
 ) -> None:
-    """ESPACIO: en estática guarda; en dinámica arranca o cierra la grabación.
+    """ESPACIO en estática: guarda lo que la mano acaba de sostener.
 
-    La asimetría es la del gesto que se está grabando. Una estática ya está ahí:
-    la mano lleva un segundo quieta y lo que se guarda es lo que acaba de pasar.
-    Una dinámica hay que delimitarla, porque su principio y su final son parte de
-    la seña y solo quien firma sabe dónde están.
+    Las dinámicas no pasan por aquí desde el Bloque 4: las delimita la máquina
+    de estados (`_grabar_dinamica`).
     """
-    if sesion.kind is SampleKind.DYNAMIC and sesion.grabando is None:
-        sesion.grabando = []
-        sesion.mensaje = "grabando: ESPACIO para cerrar, r para descartar"
-        return
-
-    if sesion.grabando is not None:
-        frames = tuple(sesion.grabando)
-    else:
-        frames = buffer.tail(minimum_frames(sesion.kind, config))
+    frames = buffer.tail(minimum_frames(sesion.kind, config))
 
     resultado = guardar_muestra(
         frames=frames,
@@ -444,6 +476,211 @@ def _al_pulsar_guardar(
     buffer.clear()
 
 
+def _tasa(marcas: deque[float], config: Config) -> float:
+    """Cuadros por segundo de los últimos cuadros, o la nominal si no hay aún."""
+    if len(marcas) < 2 or marcas[-1] <= marcas[0]:
+        return float(config.capture.camera_fps)
+    return (len(marcas) - 1) / (marcas[-1] - marcas[0])
+
+
+def _grabar_dinamica(
+    *,
+    camera: Camera,
+    detector: HandDetector,
+    config: Config,
+    sesion: _Sesion,
+    vigia: HandMismatchWatcher,
+    ventana: str,
+    guarda_video: bool,
+    imagenes: list[Any],
+    cuadros_maximos: int,
+    fps: float,
+    raiz: Path,
+    signer_id: str,
+    session_id: str,
+    condiciones: Condiciones,
+) -> bool:
+    """Graba una dinámica delimitada por la máquina de estados (Bloque 4).
+
+    ESPACIO la arma. Desde ahí, la **misma** máquina que usa la demo, con la tasa
+    medida, decide dónde empieza el trazo y dónde termina: la muestra es lo que
+    el clasificador recibiría en vivo, más el reposo que lo cerró. Si en
+    `capture.dynamic_max_ms` no entrega un trazo cerrado, la muestra se rechaza:
+    nunca más se guarda un trazo truncado. `r` cancela y `q` sale.
+
+    Devuelve `False` si se pidió salir.
+    """
+    import cv2
+
+    registro: list[BufferedFrame] = []
+    buffer_local = FrameBuffer(capacity=config.capture.static_frames)
+    estado = {"salir": False, "cancelada": False}
+    inicio = time.perf_counter()
+    tope_s = config.capture.dynamic_max_ms / 1000.0
+    sesion.grabando = registro
+    sesion.mensaje = "grabando: haz la letra y deten la mano al terminar (r cancela)"
+
+    def fuente() -> Iterator[FrameSlot]:
+        while time.perf_counter() - inicio < tope_s:
+            frame = camera.read()
+            slot = detector.detect(frame.rgb)
+            registro.append(BufferedFrame(slot=slot, luminance=frame.mean_luminance))
+            buffer_local.push(slot, frame.mean_luminance)
+            if guarda_video:
+                imagenes.append(frame.bgr.copy())
+                del imagenes[: max(0, len(imagenes) - cuadros_maximos)]
+            calidad = evaluate_window(
+                buffer_local.tail(minimum_frames(SampleKind.DYNAMIC, config)),
+                SampleKind.DYNAMIC,
+                config,
+            )
+            aviso = vigia.observe(slot)
+            cv2.imshow(
+                ventana,
+                _dibujar(frame.bgr, slot, calidad, sesion, config, guarda_video, aviso),
+            )
+            tecla = cv2.waitKey(1) & 0xFF
+            if tecla in _SALIR:
+                estado["salir"] = True
+                return
+            if tecla in _REHACER:
+                estado["cancelada"] = True
+                return
+            yield slot
+
+    resultado = delimit_dynamic_stroke(fuente(), config, fps)
+    sesion.grabando = None
+    if estado["salir"]:
+        return False
+    if estado["cancelada"]:
+        sesion.mensaje = "grabacion descartada"
+        return True
+    if isinstance(resultado, Rejection):
+        sesion.mensaje = _rechazo_guardado(
+            resultado,
+            registro,
+            sesion,
+            config,
+            fps,
+            raiz,
+            signer_id,
+            session_id,
+            condiciones,
+        )
+        return True
+
+    frames = tuple(registro[resultado.start : resultado.end + 1])
+    guardada = guardar_muestra(
+        frames=frames,
+        kind=SampleKind.DYNAMIC,
+        label=sesion.label,
+        config=config,
+        raiz=raiz,
+        signer_id=signer_id,
+        session_id=session_id,
+        condiciones=condiciones,
+        con_video=guarda_video,
+        stroke_frames=resultado.stroke_frames,
+    )
+    if isinstance(guardada, Rejection):
+        sesion.mensaje = _rechazo_guardado(
+            guardada,
+            registro,
+            sesion,
+            config,
+            fps,
+            raiz,
+            signer_id,
+            session_id,
+            condiciones,
+        )
+        return True
+    if guarda_video and guardada.video is not None:
+        _guardar_video(
+            guardada.video, imagenes[-len(frames) :], config.capture.camera_fps
+        )
+    etiqueta = sesion.label.value
+    sesion.guardadas[etiqueta] = sesion.guardadas.get(etiqueta, 0) + 1
+    sesion.mensaje = (
+        f"guardada {guardada.path.name}: trazo de {resultado.stroke_frames} frames "
+        f"+ {len(frames) - resultado.stroke_frames} de reposo"
+    )
+    return True
+
+
+def _rechazo_guardado(
+    motivo: Rejection,
+    registro: list[BufferedFrame],
+    sesion: _Sesion,
+    config: Config,
+    fps: float,
+    raiz: Path,
+    signer_id: str,
+    session_id: str,
+    condiciones: Condiciones,
+) -> str:
+    """Guarda el intento rechazado y devuelve el mensaje para el HUD (Paso 0)."""
+    ruta = guardar_intento_rechazado(
+        motivo=motivo,
+        registro=tuple(registro),
+        label=sesion.label,
+        config=config,
+        fps=fps,
+        raiz=raiz,
+        signer_id=signer_id,
+        session_id=session_id,
+        condiciones=condiciones,
+    )
+    guardado = f" (intento en {REJECTED_DIRNAME}/{ruta.name})" if ruta else ""
+    return f"no se guardo: {explain(motivo)}{guardado}"
+
+
+def guardar_intento_rechazado(
+    *,
+    motivo: Rejection,
+    registro: tuple[BufferedFrame, ...],
+    label: Label,
+    config: Config,
+    fps: float,
+    raiz: Path,
+    signer_id: str,
+    session_id: str,
+    condiciones: Condiciones,
+) -> Path | None:
+    """Escribe una grabación dinámica rechazada, entera y en crudo (Paso 0).
+
+    Lo que la cámara entregó desde que se armó la grabación, huecos incluidos, con
+    el motivo y la tasa con la que la máquina de estados la delimitó. Queda en
+    `<LETRA>/rechazados/`, fuera del alcance del entrenamiento, para volver a
+    segmentarla (`lsm-capture rechazados`) cuando la tubería tolere más, sin
+    regrabarla. Un intento en el que el detector no vio ninguna mano no tiene
+    nada que reprocesar y no se escribe: devuelve `None`.
+    """
+    mano = next(
+        (b.slot.handedness for b in registro if isinstance(b.slot, RawFrame)), None
+    )
+    if mano is None:
+        return None
+    return write_rejected_attempt(
+        raiz,
+        RejectedAttempt(
+            label=label.value,
+            signer_id=signer_id,
+            session_id=session_id,
+            timestamp=now(),
+            handedness=mano,
+            light_level=condiciones.light_level,
+            light_direction=condiciones.light_direction,
+            distance=condiciones.distance,
+            mean_luminance=sum(b.luminance for b in registro) / len(registro),
+            reason=motivo.value,
+            fps=fps,
+            segmentation=config.segmentation.model_dump(mode="json"),
+            frames=tuple(b.slot for b in registro),
+        ),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Guardada:
     """Una muestra que sí se escribió, y con qué números."""
@@ -465,6 +702,7 @@ def guardar_muestra(
     session_id: str,
     condiciones: Condiciones,
     con_video: bool = False,
+    stroke_frames: int | None = None,
 ) -> Guardada | Rejection:
     """Evalúa una ventana y, si sirve, la escribe. El paso que importa de verdad.
 
@@ -478,7 +716,10 @@ def guardar_muestra(
     ese test no existiría y la única forma de comprobar la fase sería sentarse
     delante de una webcam.
     """
-    quality = evaluate_window(frames, kind, config)
+    # Bloque 4: de una dinámica delimitada por la máquina se evalúa el trazo,
+    # que es lo que se entrena; el reposo que lo cerró se guarda sin juzgarlo.
+    evaluada = frames if stroke_frames is None else frames[:stroke_frames]
+    quality = evaluate_window(evaluada, kind, config)
     if quality.rejection is not None:
         return quality.rejection
 
@@ -519,6 +760,9 @@ def guardar_muestra(
             # esta muestra dentro de seis meses. Ver `SampleMetadata`.
             handedness_swapped=config.hands.mediapipe_reports_mirrored_handedness,
             video=nombre_video,
+            stroke_frames=stroke_frames,
+            feature_spec_version=FEATURE_SPEC_VERSION,
+            preprocessing=preprocessing_record(config),
         ),
         frames=tuple(buffered.slot for buffered in frames),
     )
@@ -553,6 +797,7 @@ def _dibujar(
     sesion: _Sesion,
     config: Config,
     guarda_video: bool,
+    aviso_mano: bool = False,
 ) -> Any:
     """Arma el cuadro del preview: espejo, landmarks y HUD, en ese orden.
 
@@ -584,6 +829,7 @@ def _dibujar(
             grabando=None if sesion.grabando is None else len(sesion.grabando),
             mensaje=sesion.mensaje,
             guarda_video=guarda_video,
+            aviso_mano=aviso_mano,
         ),
     )
     return lienzo
@@ -594,38 +840,37 @@ def _dibujar(
 # --------------------------------------------------------------------------- #
 
 
-_GUION_CALIBRACION = """CALIBRACIÓN DE LATERALIDAD
+_GUION_CALIBRACION = """CALIBRACIÓN: QUE LA CÁMARA NO ESPEJE LA IMAGEN
 
-Levanta tu mano DERECHA delante de la cámara, con la palma hacia ella.
+Levanta tu mano DERECHA junto a tu hombro derecho, separada del cuerpo, con la
+palma hacia la cámara, y déjala ahí.
 
-Mira lo que dice el preview arriba a la derecha:
+El preview va espejado para que te veas como en un espejo, pero lo que se
+comprueba es la imagen que recibe el detector, que tiene que llegar SIN espejar
+(feature-spec.md §0.3). En ella tu lado derecho queda a la IZQUIERDA.
 
-  dice "mano: RIGHT"  ->  correcto. Pulsa S para confirmar.
-  dice "mano: LEFT"   ->  el interruptor está al revés. Pulsa Q, cambia
-                          hands.mediapipe_reports_mirrored_handedness a {contrario}
-                          en config.yaml, y vuelve a ejecutar este comando.
-  no dice nada        ->  no te está detectando: acércate o mejora la luz.
+  arriba dice "entrada: SIN ESPEJAR"  ->  correcto. Pulsa S para confirmar.
+  arriba dice "entrada: ESPEJADA"     ->  la cámara o su driver espejan la imagen
+                                          por su cuenta. Desactiva el espejo en
+                                          la configuración de la webcam y repite.
+  no dice nada                         ->  no te detecta: acércate o mejora la luz.
 
-Por qué este minuto importa: si la lateralidad está invertida, TODAS las muestras
-se canonizan hacia la mano contraria. El modelo entrenará bien, inferirá bien y la
-precisión será idéntica — el error solo aparece en la Fase 7, cuando MediaPipe JS
-use la convención contraria y la app web confunda cada seña con su espejo. No hay
-ninguna prueba automática que lo detecte, por eso hace falta un ojo humano."""
+Por qué importa: desde el ADR 0017 el espejo del contrato lo decide la mano que
+declaras, no lo que diga MediaPipe. Con la entrada espejada, tu mano derecha se
+vería como izquierda y todo el dataset saldría reflejado, sin ningún síntoma."""
 
 
 def _cmd_calibrar(args: argparse.Namespace) -> int:
-    """Confirma a ojo la lateralidad y deja constancia.
+    """Comprueba que la entrada del detector no va espejada y lo deja escrito.
 
-    Es el único punto del proyecto donde una persona aporta información que
-    ninguna prueba puede producir. Todo lo demás se comprueba solo; esto no,
-    porque el sistema no tiene forma de saber qué mano levantó quien está
-    delante.
+    La comprobación es geométrica —de qué lado de la imagen aparece la mano
+    derecha levantada— y no depende de la etiqueta de MediaPipe. Una persona
+    tiene que levantar la mano; lo que ya no tiene que hacer es leer y juzgar.
     """
     config = load_config(args.config)
     raiz: Path = args.raiz
-    swap = config.hands.mediapipe_reports_mirrored_handedness
 
-    print(_GUION_CALIBRACION.format(contrario=str(not swap).lower()))
+    print(_GUION_CALIBRACION)
     print()
 
     detector = build_detector(config)
@@ -654,19 +899,14 @@ def _cmd_calibrar(args: argparse.Namespace) -> int:
         raiz,
         Calibration(
             camera=clave,
-            swap_handedness=swap,
-            convention=HANDEDNESS_CONVENTION,
+            entrada_sin_espejar=True,
             fecha=now(),
             width=ancho,
             height=alto,
             confirmado_por=args.confirmado_por,
         ),
     )
-    print(
-        f"{ruta}: {clave} calibrada\n"
-        f"  convención: {HANDEDNESS_CONVENTION} · "
-        f"mediapipe_reports_mirrored_handedness = {str(swap).lower()}"
-    )
+    print(f"{ruta}: {clave} calibrada · la entrada del detector llega sin espejar")
     if not args.confirmado_por:
         print("  aviso: nadie firmó la confirmación. Usa --confirmado-por.")
     return 0
@@ -675,57 +915,74 @@ def _cmd_calibrar(args: argparse.Namespace) -> int:
 def _bucle_calibracion(
     *, camera: Camera, detector: HandDetector, config: Config, camara: str
 ) -> tuple[int, int] | None:
-    """Muestra la lateralidad resuelta hasta que alguien confirme o cancele.
+    """Mide de qué lado aparece la mano derecha hasta que alguien confirme.
 
-    Devuelve la resolución confirmada, o `None` si se canceló. **No hay
-    confirmación por omisión**: cerrar la ventana o pulsar `q` no calibra nada,
-    porque el valor de este registro es exactamente que alguien miró.
+    Solo deja confirmar tras `capture.calibration_frames` cuadros seguidos con la
+    mano del lado que corresponde a una entrada sin espejar: un cuadro suelto no
+    prueba nada. Devuelve la resolución confirmada, o `None` si se canceló.
     """
     import cv2
 
     ventana = "calibracion LSM"
     espejo = config.capture.preview_mirror
+    necesarios = config.capture.calibration_frames
+    racha_bien = 0
+    racha_mal = 0
 
     while True:
         frame = camera.read()
         slot = detector.detect(frame.rgb)
+        if isinstance(slot, RawFrame):
+            if input_looks_unmirrored(slot, Handedness.RIGHT):
+                racha_bien, racha_mal = racha_bien + 1, 0
+            else:
+                racha_bien, racha_mal = 0, racha_mal + 1
+        else:
+            racha_bien = racha_mal = 0
+
+        if racha_bien >= necesarios:
+            estado = "SIN ESPEJAR (S confirma)"
+        elif racha_mal >= necesarios:
+            estado = "ESPEJADA: no se puede confirmar"
+        elif isinstance(slot, RawFrame):
+            estado = "midiendo..."
+        else:
+            estado = "--"
 
         lienzo = cv2.flip(frame.bgr, 1) if espejo else frame.bgr.copy()
         if isinstance(slot, RawFrame):
             draw_landmarks(lienzo, slot, mirrored=espejo)
-        _dibujar_calibracion(lienzo, slot, camara)
+        _dibujar_calibracion(lienzo, estado, camara)
         cv2.imshow(ventana, lienzo)
 
         tecla = cv2.waitKey(1) & 0xFF
         if tecla in _SALIR:
             cv2.destroyWindow(ventana)
             return None
-        if tecla in _CONFIRMAR and isinstance(slot, RawFrame):
+        if tecla in _CONFIRMAR and racha_bien >= necesarios:
             cv2.destroyWindow(ventana)
             return (frame.width, frame.height)
 
 
-def _dibujar_calibracion(imagen: Any, slot: FrameSlot, camara: str) -> None:
-    """El HUD mínimo de la calibración: la mano detectada, en grande."""
+def _dibujar_calibracion(imagen: Any, estado: str, camara: str) -> None:
+    """El HUD mínimo de la calibración: el veredicto, en grande."""
     import cv2
 
     alto, ancho = int(imagen.shape[0]), int(imagen.shape[1])
-    lateralidad = slot.handedness.value if isinstance(slot, RawFrame) else "--"
-
     cv2.rectangle(imagen, (0, 0), (ancho, 120), (20, 20, 20), -1)
     cv2.putText(
         imagen,
-        f"mano: {lateralidad}",
+        f"entrada: {estado}",
         (24, 74),
         0,
-        1.8,
+        1.1,
         (245, 245, 245),
-        3,
+        2,
         cv2.LINE_AA,
     )
     cv2.putText(
         imagen,
-        "levanta la mano DERECHA | S confirma | Q cancela",
+        "mano DERECHA junto al hombro derecho | S confirma | Q cancela",
         (24, 106),
         0,
         0.6,
@@ -816,20 +1073,28 @@ def _cmd_verificar(args: argparse.Namespace) -> int:
     1. Que la σ re-derivada coincida con la que se anotó al aceptarla. σ es un
        agregado de las 42 componentes sobre todos los frames: si un solo landmark
        hubiera perdido un bit al serializarse, el número cambia.
-    2. Que el archivo no tenga huecos, que es lo que `to_sample()` exige. Una
-       muestra interrumpida no se puede entrenar y conviene saberlo ahora y no en
-       mitad de la Fase 2.
+    2. Que el archivo no tenga huecos que `to_sample()` no acepte: ninguno en
+       una estática, y en una dinámica solo los cortos que el Bloque 2 rellena
+       (ADR 0021). Una muestra interrumpida no se puede entrenar y conviene
+       saberlo ahora y no en mitad de la Fase 2.
     """
     config = load_config(args.config)
     raiz: Path = args.raiz
 
     revisadas = 0
     problemas: list[str] = []
+    #: Muestras cuya σ anotada es de otra versión del contrato de features: la
+    #: re-derivada no tiene por qué coincidir (desde FEATURE_SPEC 3 la escala del
+    #: paso 4 cambió). Se revisa todo lo demás de ellas.
+    otra_version = 0
 
     for ruta in iter_sample_paths(raiz):
         try:
             almacenada = read_sample(ruta)
-            muestra = almacenada.to_sample()
+            # Plausibilidad y huecos cortos, como al entrenar (ADR 0027).
+            muestra = almacenada.to_sample(
+                Preprocessing.from_config(config, config.capture.camera_fps)
+            )
         except (DatasetError, ValueError, KeyError) as error:
             problemas.append(f"{ruta}: {error}")
             continue
@@ -843,6 +1108,12 @@ def _cmd_verificar(args: argparse.Namespace) -> int:
             continue
 
         revisadas += 1
+        if (
+            almacenada.metadata.feature_spec_version != FEATURE_SPEC_VERSION
+            or almacenada.metadata.preprocessing != preprocessing_record(config)
+        ):
+            otra_version += 1
+            continue
         sigma = extraccion.static.dispersion
         anotada = almacenada.metadata.dispersion
         if not math.isclose(sigma, anotada, rel_tol=SIGMA_REL_TOL, abs_tol=0.0):
@@ -854,6 +1125,12 @@ def _cmd_verificar(args: argparse.Namespace) -> int:
             )
 
     print(f"{revisadas} muestras releídas desde {raiz}")
+    if otra_version:
+        print(
+            f"  {otra_version} anotaron su σ con otra versión del contrato de features "
+            f"(o no la anotaron): se revisan huecos y extracción, no la σ. La "
+            f"actual es la {FEATURE_SPEC_VERSION}."
+        )
     if problemas:
         print(f"{len(problemas)} problemas:")
         for problema in problemas:
@@ -861,8 +1138,100 @@ def _cmd_verificar(args: argparse.Namespace) -> int:
         return 1
     if revisadas == 0:
         print("no hay muestras que verificar todavía")
-    else:
+    elif otra_version == revisadas:
+        print("ninguna con σ comparable; todas se pueden procesar")
+    elif otra_version == 0:
         print("todas re-derivan las mismas features que al grabarse")
+    else:
+        print(
+            f"las {revisadas - otra_version} comparables re-derivan las mismas "
+            "features que al grabarse"
+        )
+    return 0
+
+
+def _cmd_marcar_truncadas(args: argparse.Namespace) -> int:
+    """Marca las dinámicas grabadas antes del Bloque 4 que acaban en movimiento.
+
+    Hasta el Bloque 4 la captura cortaba las dinámicas en un tope de cuadros, y
+    muchas quedaron con el trazo en marcha: el modelo entrenaba con trazos que
+    el clasificador nunca recibe en vivo. Aquí no se borra nada: se escribe el
+    manifiesto `truncadas.json` en la raíz del dataset, y `load_corpus` deja
+    fuera lo que liste. Borrar el manifiesto las devuelve.
+
+    Criterio: la velocidad de cierre (§6.1.2) del último frame supera
+    `motion_threshold_per_s`. Las dinámicas con `stroke_frames` —grabadas desde
+    el Bloque 4— se cerraron por construcción y no se miran.
+    """
+    config = load_config(args.config)
+    raiz: Path = args.raiz
+    marcadas: dict[str, float] = {}
+    revisadas = 0
+    por_letra: dict[str, list[int]] = {}
+    for ruta in iter_sample_paths(raiz):
+        almacenada = read_sample(ruta)
+        meta = almacenada.metadata
+        if meta.kind is not SampleKind.DYNAMIC or meta.stroke_frames is not None:
+            continue
+        revisadas += 1
+        fila = por_letra.setdefault(meta.label, [0, 0])
+        fila[1] += 1
+        if is_truncated(almacenada.frames, config):
+            velocidad = final_velocity(almacenada.frames, config)
+            marcadas[ruta.relative_to(raiz).as_posix()] = float(velocidad or 0.0)
+            fila[0] += 1
+
+    criterio = {
+        "rule": "final closing velocity >= segmentation.motion_threshold_per_s",
+        "motion_threshold_per_s": config.segmentation.motion_threshold_per_s,
+        "closing_window_ms": config.segmentation.closing_window_ms,
+        "fps": config.capture.camera_fps,
+    }
+    destino = write_truncated_manifest(raiz, marcadas, criterio)
+    print(
+        f"{len(marcadas)} de {revisadas} dinámicas sin delimitar acaban en movimiento"
+    )
+    for letra, (n, total) in sorted(por_letra.items()):
+        print(f"  {letra:8s} {n:4d} de {total:4d}")
+    print(f"manifiesto: {destino} (bórralo para volver a incluirlas)")
+    return 0
+
+
+def _cmd_rechazados(args: argparse.Namespace) -> int:
+    """Vuelve a segmentar los intentos rechazados con la configuración de hoy.
+
+    No escribe nada: dice, por letra y por el motivo con que se rechazó cada
+    intento, cuántos saldrían ahora como un trazo aceptable (Paso 0). Cada
+    intento se reprocesa con la tasa con la que se grabó, la que la máquina usó
+    para delimitarlo.
+    """
+    config = load_config(args.config)
+    raiz: Path = args.raiz
+    #: (letra, motivo original) → [intentos, rescatados]
+    tabla: dict[tuple[str, str], list[int]] = {}
+    ahora: dict[str, int] = {}
+    for ruta in iter_rejected_attempt_paths(raiz):
+        intento = read_rejected_attempt(ruta)
+        resultado = resegment_attempt(intento.frames, config, intento.fps)
+        fila = tabla.setdefault((intento.label, intento.reason), [0, 0])
+        fila[0] += 1
+        if isinstance(resultado, Rejection):
+            ahora[resultado.value] = ahora.get(resultado.value, 0) + 1
+        else:
+            fila[1] += 1
+    if not tabla:
+        print(f"no hay intentos rechazados en {raiz}")
+        return 0
+    total = sum(f[0] for f in tabla.values())
+    rescatados = sum(f[1] for f in tabla.values())
+    print(f"{total} intentos rechazados; {rescatados} dan hoy un trazo aceptable")
+    print(f"  {'letra':8s} {'motivo original':24s} {'intentos':>8s} {'trazo hoy':>9s}")
+    for (letra, motivo), (n, ok) in sorted(tabla.items()):
+        print(f"  {letra:8s} {motivo:24s} {n:8d} {ok:9d}")
+    if ahora:
+        print("los que siguen rechazados, por el motivo de hoy:")
+        for motivo, n in sorted(ahora.items(), key=lambda kv: -kv[1]):
+            print(f"  {motivo:24s} {n:5d}")
     return 0
 
 
@@ -972,7 +1341,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     calibrar = subcomandos.add_parser(
         "calibrar",
-        help="confirma a ojo que la lateralidad detectada es la mano real",
+        help="comprueba que el cuadro llega al detector sin espejar",
     )
     calibrar.add_argument(
         "--confirmado-por",
@@ -985,6 +1354,7 @@ def _build_parser() -> argparse.ArgumentParser:
     grabar = subcomandos.add_parser("grabar", help="sesión de captura con cámara")
     grabar.add_argument("--firmante", required=True, help="signer_id de quien firma")
     grabar.add_argument("--sesion", required=True, help="session_id de la grabación")
+    grabar.add_argument("--mano", required=True, choices=sorted(MANOS), help=AYUDA_MANO)
     grabar.add_argument(
         "--letras",
         default=None,
@@ -1052,6 +1422,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="relee el dataset y comprueba que las features se re-derivan igual",
     )
     verificar.set_defaults(func=_cmd_verificar)
+
+    truncadas = subcomandos.add_parser(
+        "marcar-truncadas",
+        help=(
+            "marca las dinámicas grabadas antes del Bloque 4 que acaban con la "
+            "mano en movimiento, para excluirlas sin borrarlas"
+        ),
+    )
+    truncadas.set_defaults(func=_cmd_marcar_truncadas)
+
+    rechazados = subcomandos.add_parser(
+        "rechazados",
+        help=(
+            "vuelve a segmentar los intentos dinámicos rechazados con la "
+            "configuración actual y dice cuántos darían hoy un trazo aceptable"
+        ),
+    )
+    rechazados.set_defaults(func=_cmd_rechazados)
 
     return parser
 

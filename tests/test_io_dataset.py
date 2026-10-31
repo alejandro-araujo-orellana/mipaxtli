@@ -37,6 +37,7 @@ from lsm.io.dataset import (
     save_consent,
     write_sample,
 )
+from lsm.preprocessing import Preprocessing
 from lsm.synthetic import arc_offsets, canonical_hand, moving_sequence, still_sequence
 from lsm.types import (
     Distance,
@@ -365,3 +366,149 @@ def test_un_registro_de_otra_version_se_rechaza(tmp_path: Path) -> None:
 
     with pytest.raises(DatasetError, match="schema_version"):
         load_consents(tmp_path)
+
+
+def _con_un_hueco() -> FrameStream:
+    frames = still_sequence(canonical_hand(), length=24).frames
+    return (*frames[:10], InvalidFrame(reason=InvalidReason.NO_HAND), *frames[11:])
+
+
+def _preprocesado() -> Preprocessing:
+    from lsm.config import Config
+
+    return Preprocessing.from_config(Config(), 30.0)
+
+
+def test_una_dinamica_con_un_hueco_corto_se_reconstruye_con_politica() -> None:
+    """Bloque 2 (ADR 0021): con política, la dinámica se rellena y dice cuánto."""
+    convertida = muestra(frames=_con_un_hueco(), kind=SampleKind.DYNAMIC).to_sample(
+        _preprocesado()
+    )
+
+    assert convertida.interpolated_frames == 1
+    assert convertida.implausible_frames == 0
+    assert len(convertida.sequence.frames) == 24
+
+
+def test_una_estatica_con_un_hueco_largo_sigue_siendo_un_error() -> None:
+    """Más largo que `stable_max_gap_ms` no se rellena (Paso 4)."""
+    frames = still_sequence(canonical_hand(), length=24).frames
+    hueco = InvalidFrame(reason=InvalidReason.NO_HAND)
+    with pytest.raises(DatasetError, match="huecos"):
+        muestra(frames=(*frames[:10], *(hueco,) * 4, *frames[14:])).to_sample(
+            _preprocesado()
+        )
+
+
+def test_una_estatica_con_un_parpadeo_se_rellena() -> None:
+    """Paso 4 (ADR 0029): como en vivo en STABLE."""
+    convertida = muestra(frames=_con_un_hueco()).to_sample(_preprocesado())
+
+    assert convertida.interpolated_frames == 1
+    assert len(convertida.sequence.frames) == 24
+
+
+def test_un_cuadro_imposible_de_una_dinamica_se_rellena_y_se_cuenta() -> None:
+    """ADR 0027: al cargar, la muestra pasa por la plausibilidad como en vivo. Un
+    salto de media pantalla en un cuadro se invalida y se rellena."""
+    from dataclasses import replace
+
+    from lsm.config import Config
+
+    frames = list(still_sequence(canonical_hand(), length=24).frames)
+    frames[12] = replace(
+        frames[12],
+        landmarks=tuple(
+            replace(lm, x=lm.x + 0.4, y=lm.y + 0.3) for lm in frames[12].landmarks
+        ),
+    )
+
+    # Sin One Euro: lo que se comprueba es el relleno exacto del cuadro.
+    sin_filtro = Preprocessing.from_config(
+        Config.model_validate({"smoothing": {"enabled": False}}), 30.0
+    )
+    convertida = muestra(frames=tuple(frames), kind=SampleKind.DYNAMIC).to_sample(
+        sin_filtro
+    )
+
+    assert convertida.interpolated_frames == 1
+    assert convertida.implausible_frames == 1
+    assert convertida.sequence.frames[12].landmarks == frames[11].landmarks
+
+
+def test_sin_politica_una_dinamica_con_hueco_sigue_siendo_un_error() -> None:
+    with pytest.raises(DatasetError, match="huecos"):
+        muestra(frames=_con_un_hueco(), kind=SampleKind.DYNAMIC).to_sample()
+
+
+def test_una_dinamica_con_stroke_frames_entrena_solo_el_trazo(tmp_path: Path) -> None:
+    """Bloque 4: el reposo que cerró el trazo se guarda, pero no se entrena."""
+    frames = still_sequence(canonical_hand(), length=30).frames
+    guardada = muestra(frames=frames, kind=SampleKind.DYNAMIC, stroke_frames=18)
+
+    releida = read_sample(write_sample(tmp_path, guardada))
+
+    assert releida.metadata.stroke_frames == 18
+    assert len(releida.frames) == 30
+    assert len(releida.to_sample().sequence.frames) == 18
+
+
+def test_el_manifiesto_de_truncadas_las_deja_fuera_del_corpus(tmp_path: Path) -> None:
+    from lsm.io.corpus import load_corpus
+    from lsm.io.dataset import write_truncated_manifest
+
+    rutas = [write_sample(tmp_path, muestra()) for _ in range(3)]
+    marcada = rutas[1].relative_to(tmp_path).as_posix()
+    write_truncated_manifest(tmp_path, {marcada: 1.5}, {"rule": "test"})
+
+    corpus = load_corpus(tmp_path, ("A",), allow_synthetic=False, repo=tmp_path)
+
+    assert len(corpus.samples) == 2
+    assert corpus.provenance.excluded_truncated == 1
+    assert rutas[1].exists()  # no se borra
+
+
+def test_las_muestras_anteriores_a_la_definicion_de_su_letra_quedan_fuera(
+    tmp_path: Path,
+) -> None:
+    """`corpus.exclude_before`: la X grabada antes de su definición final es otra
+    seña con la misma etiqueta —aunque sea del mismo día—. Se deja fuera sin
+    borrarla; las otras letras y las X nuevas entran."""
+    from datetime import datetime, timedelta, timezone
+
+    from lsm.io.corpus import load_corpus
+
+    mexico = timezone(timedelta(hours=-6))
+    vieja = datetime(2026, 9, 29, 11, 26, tzinfo=mexico)
+    nueva = datetime(2026, 9, 29, 11, 40, tzinfo=mexico)
+    rutas = [
+        write_sample(tmp_path, muestra(label="X", timestamp=vieja)),
+        write_sample(tmp_path, muestra(label="X", timestamp=nueva)),
+        write_sample(tmp_path, muestra(label="A", timestamp=vieja)),
+    ]
+
+    corpus = load_corpus(
+        tmp_path,
+        ("A", "X"),
+        allow_synthetic=False,
+        repo=tmp_path,
+        exclude_before={"X": datetime(2026, 9, 29, 11, 35, tzinfo=mexico)},
+    )
+
+    assert sorted((s.label, s.timestamp) for s in corpus.samples) == [
+        ("A", vieja),
+        ("X", nueva),
+    ]
+    assert corpus.provenance.excluded_by_date == 1
+    assert corpus.provenance.excluded_by_date_detail == (("X/s01", 1),)
+    assert all(ruta.exists() for ruta in rutas)
+
+
+def test_la_x_de_antes_de_hoy_queda_fuera_por_defecto() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from lsm.config import Config, load_config
+
+    once_35 = datetime(2026, 9, 29, 11, 35, tzinfo=timezone(timedelta(hours=-6)))
+    assert Config().corpus.exclude_before == {"X": once_35}
+    assert load_config("config.yaml").corpus == Config().corpus

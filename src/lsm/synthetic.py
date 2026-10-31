@@ -149,14 +149,36 @@ def mirrored_x(points: Points3, axis_x: float | None = None) -> Points3:
 
 
 def collapsed_scale(points: Points3) -> Points3:
-    """Coloca el nudillo del dedo medio sobre la muñeca: escala degenerada.
+    """Coloca los cuatro nudillos sobre la muñeca: escala degenerada.
 
-    El paso 4 debe marcar el frame inválido en vez de dividir por ~0.
+    El paso 4 debe marcar el frame inválido en vez de dividir por ~0. Desde
+    FEATURE_SPEC 3 la escala es el tamaño de palma, así que hay que colapsar la
+    palma entera; mover solo el nudillo 9 es la palma de canto (`edge_on_palm`).
     """
     mutated = list(points)
+    wrist = points[LandmarkIndex.WRIST]
+    for knuckle in (
+        LandmarkIndex.INDEX_MCP,
+        LandmarkIndex.MIDDLE_MCP,
+        LandmarkIndex.RING_MCP,
+        LandmarkIndex.PINKY_MCP,
+    ):
+        mutated[knuckle] = (wrist[0], wrist[1], points[knuckle][2])
+    return tuple(mutated)
+
+
+def edge_on_palm(points: Points3, offset_px: float = 0.0) -> Points3:
+    """El nudillo del dedo medio casi sobre la muñeca, el resto de la palma igual.
+
+    Es la palma de canto de la X (ADR 0019, 0020): la escala muñeca → nudillo 9
+    se colapsa pero el tamaño de palma no. `offset_px` lo deja a esa distancia
+    de la muñeca, en `x`.
+    """
+    mutated = list(points)
+    wrist = points[LandmarkIndex.WRIST]
     mutated[LandmarkIndex.MIDDLE_MCP] = (
-        points[LandmarkIndex.WRIST][0],
-        points[LandmarkIndex.WRIST][1],
+        wrist[0] + offset_px,
+        wrist[1],
         points[LandmarkIndex.MIDDLE_MCP][2],
     )
     return tuple(mutated)
@@ -498,6 +520,102 @@ def synthetic_samples(
                             mean_luminance=0.35 + 0.05 * signer,
                             mean_scale_px=100.0 + 6.0 * signer,
                             kind=SampleKind.STATIC,
+                        )
+                    )
+    return tuple(muestras)
+
+
+# --------------------------------------------------------------------------- #
+# Dataset sintético dinámico (Fase 5)
+# --------------------------------------------------------------------------- #
+#
+# Lo mismo que el de arriba para el clasificador dinámico: que `lsm-train` y
+# `lsm-eval-dinamico` corran sin grabaciones. **Tampoco se parece a LSM**: cada
+# clase traza una figura de Lissajous distinta con una mano distinta, y cada
+# repetición la ejecuta a otro ritmo y con otra amplitud, que es la variación que
+# DTW existe para tolerar.
+
+
+def _trazo_de_clase(ordinal: int, t: float) -> tuple[float, float]:
+    """Punto de la figura de la clase en `t ∈ [0, 1]`, en píxeles desde el inicio.
+
+    Frecuencias y fase salen del ordinal, así que dos clases dan figuras
+    distintas por construcción. Empieza en el origen para que el primer frame
+    sea el punto de partida del trazo, como en τ.
+    """
+    fx = 1 + ordinal % 3
+    fy = 1 + (ordinal // 3) % 3
+    fase = 0.5 * math.pi * (ordinal % 4)
+    x = 90.0 * (math.sin(2.0 * math.pi * fx * t + fase) - math.sin(fase))
+    y = 70.0 * math.sin(2.0 * math.pi * fy * t)
+    return (x, y)
+
+
+def synthetic_dynamic_samples(
+    labels: tuple[str, ...],
+    *,
+    signers: int = 3,
+    sessions: int = 1,
+    repetitions: int = 4,
+    width: int = 1280,
+    height: int = 720,
+) -> tuple[Sample, ...]:
+    """Muestras `DYNAMIC` etiquetadas, deterministas y sin cámara.
+
+    El ordinal de cada clase es su **posición en `labels`**, como en
+    `synthetic_samples`. La duración varía entre 20 y 40 frames y el ritmo no es
+    uniforme —el trazo se acelera y frena—, de modo que dos repeticiones de la
+    misma letra no se alinean frame a frame y la distancia euclidiana directa las
+    separaría: es la prueba de que DTW hace su trabajo.
+    """
+    if not labels:
+        raise ValueError("un dataset necesita al menos una etiqueta")
+    muestras: list[Sample] = []
+    for ordinal, label in enumerate(labels):
+        base = class_hand(ordinal)
+        for signer in range(signers):
+            mano = _signer_hand(base, signer)
+            signer_id = f"sint{signer:02d}"
+            for session in range(sessions):
+                session_id = f"{signer_id}-d{session:02d}"
+                for repeticion in range(repetitions):
+                    ruido = _Noise(f"dyn|{label}|{signer}|{session}|{repeticion}")
+                    largo = 30 + int(10.0 * ruido.next())
+                    amplitud = 1.0 + 0.15 * ruido.next()
+                    sesgo = 0.25 * ruido.next()
+                    inicio = (560.0 + 60.0 * ruido.next(), 360.0 + 40.0 * ruido.next())
+                    frames: list[RawFrame] = []
+                    for index in range(largo):
+                        u = index / (largo - 1)
+                        # Ritmo no uniforme: t(u) monótona con t(0)=0 y t(1)=1.
+                        t = u + sesgo * u * (1.0 - u)
+                        dx, dy = _trazo_de_clase(ordinal, t)
+                        frames.append(
+                            to_frame(
+                                translated(
+                                    mano,
+                                    inicio[0] + amplitud * dx + 0.8 * ruido.next(),
+                                    inicio[1] + amplitud * dy + 0.8 * ruido.next(),
+                                ),
+                                width=width,
+                                height=height,
+                            )
+                        )
+                    muestras.append(
+                        Sample(
+                            sequence=Sequence(frames=tuple(frames)),
+                            label=label,
+                            signer_id=signer_id,
+                            session_id=session_id,
+                            timestamp=_SYNTHETIC_EPOCH
+                            + timedelta(minutes=len(muestras)),
+                            handedness=Handedness.RIGHT,
+                            light_level=LightLevel.INDOOR,
+                            light_direction=LightDirection.FRONTAL,
+                            distance=Distance.MEDIUM,
+                            mean_luminance=0.35 + 0.05 * signer,
+                            mean_scale_px=100.0 + 6.0 * signer,
+                            kind=SampleKind.DYNAMIC,
                         )
                     )
     return tuple(muestras)

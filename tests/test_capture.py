@@ -31,17 +31,18 @@ from lsm.synthetic import (
     canonical_hand,
     collapsed_scale,
     fist_hand,
-    mirrored_x,
     moving_sequence,
     still_sequence,
     to_frame,
     translated,
 )
 from lsm.types import (
+    FrameSlot,
     Handedness,
     InvalidFrame,
     InvalidReason,
     Landmark,
+    RawFrame,
     SampleKind,
     Sequence,
 )
@@ -202,26 +203,47 @@ def test_una_ventana_corta_se_rechaza_por_frames_y_no_por_otra_cosa() -> None:
     assert quality.dispersion is None
 
 
-def test_un_hueco_en_la_ventana_la_rechaza() -> None:
-    """Si el detector perdió la mano a mitad, la muestra no describe una seña
-    continua y coserla inventaría un movimiento que nadie ejecutó."""
-    config = Config()
-    frames = quieta(config)
-    con_hueco = (
-        *frames[:5],
-        BufferedFrame(slot=InvalidFrame(reason=InvalidReason.NO_HAND), luminance=LUZ),
-        *frames[5:],
+def _con_hueco(
+    frames: tuple[BufferedFrame, ...], largo: int
+) -> tuple[BufferedFrame, ...]:
+    hueco = BufferedFrame(
+        slot=InvalidFrame(reason=InvalidReason.NO_HAND), luminance=LUZ
     )
+    return (*frames[:5], *(hueco,) * largo, *frames[5:])
 
-    quality = evaluate_window(con_hueco, SampleKind.STATIC, config)
+
+def test_un_hueco_largo_en_la_ventana_la_rechaza() -> None:
+    """Si el detector perdió la mano más de `stable_max_gap_ms`, la muestra no
+    describe una seña continua y coserla inventaría lo que nadie ejecutó."""
+    config = Config()
+
+    quality = evaluate_window(_con_hueco(quieta(config), 4), SampleKind.STATIC, config)
 
     assert quality.rejection is Rejection.HAS_GAPS
 
 
-def test_un_hueco_al_final_tambien_la_rechaza() -> None:
-    """No basta con probar el hueco en medio: los tres sitios se comportan
-    distinto en `split_valid_runs`, y solo este deja una única secuencia válida —
-    más corta que la ventana."""
+def test_un_parpadeo_del_detector_en_una_estatica_se_rellena() -> None:
+    """Paso 4 (ADR 0029): un hueco de hasta `stable_max_gap_ms` en una estática
+    se rellena, como en vivo en STABLE, y la muestra se acepta."""
+    config = Config()
+
+    quality = evaluate_window(_con_hueco(quieta(config), 1), SampleKind.STATIC, config)
+
+    assert quality.accepted
+
+
+def test_sin_relleno_estatico_cualquier_hueco_la_rechaza() -> None:
+    """Con `stable_max_gap_ms: 0` (la regla de antes del Paso 4)."""
+    config = Config.model_validate({"segmentation": {"stable_max_gap_ms": 0.0}})
+
+    quality = evaluate_window(_con_hueco(quieta(config), 1), SampleKind.STATIC, config)
+
+    assert quality.rejection is Rejection.HAS_GAPS
+
+
+def test_un_hueco_al_final_se_recorta() -> None:
+    """Los huecos del borde no se rellenan: se recortan, y la muestra queda con
+    los frames válidos."""
     config = Config()
     frames = (
         *quieta(config),
@@ -230,7 +252,7 @@ def test_un_hueco_al_final_tambien_la_rechaza() -> None:
 
     quality = evaluate_window(frames, SampleKind.STATIC, config)
 
-    assert quality.rejection is Rejection.HAS_GAPS
+    assert quality.accepted
 
 
 def test_una_estatica_temblorosa_se_rechaza_por_sigma() -> None:
@@ -363,18 +385,18 @@ def test_la_sigma_no_decide_en_las_dinamicas() -> None:
 
 
 def test_una_grabacion_dinamica_pasada_de_frames_se_rechaza() -> None:
-    """El tope existe porque una grabación dinámica se cierra a mano y olvidarse
-    es fácil. Una estática no lo tiene: sale del buffer circular y mide lo que
-    mide."""
+    """El tope de una dinámica es `dynamic_max_ms` a la tasa nominal (Bloque 4).
+    Una estática no lo tiene: sale del buffer circular y mide lo que mide."""
+    from lsm.segmentation import frames_from_ms
+
     config = Config()
-    frames = dinamica_realista(config.capture.dynamic_max_frames + 1)
+    tope = frames_from_ms(config.capture.dynamic_max_ms, config.capture.camera_fps)
+    frames = dinamica_realista(tope + 1)
 
     quality = evaluate_window(frames, SampleKind.DYNAMIC, config)
 
     assert quality.rejection is Rejection.TOO_MANY_FRAMES
-    assert maximum_frames(SampleKind.DYNAMIC, config) == (
-        config.capture.dynamic_max_frames
-    )
+    assert maximum_frames(SampleKind.DYNAMIC, config) == tope
     assert maximum_frames(SampleKind.STATIC, config) is None
 
 
@@ -413,28 +435,35 @@ def test_una_dinamica_admite_menos_frames_que_una_estatica() -> None:
     assert minimum_frames(SampleKind.STATIC, config) == config.capture.static_frames
 
 
-def test_cambiar_de_mano_a_mitad_de_muestra_la_rechaza() -> None:
-    """El paso 2 espeja en X según este valor: media muestra saldría reflejada
-    respecto de la otra media y el vector promedio describiría una mano que no
-    existe."""
+def test_una_etiqueta_de_mediapipe_que_cambia_ya_no_rechaza_la_muestra() -> None:
+    """Hasta el ADR 0017 esto era `MIXED_HANDEDNESS`: si MediaPipe cambiaba de
+    etiqueta a mitad de muestra, se rechazaba. Con la mano **declarada** ese caso
+    deja de existir: todos los frames llevan la mano de la sesión, y lo que diga
+    MediaPipe viaja aparte en `detected_handedness` sin decidir nada. Rechazarlo
+    sesgaba el dataset hacia los intentos en que MediaPipe no dudó —justo los de
+    la J y la Q con la palma de frente—."""
+    from dataclasses import replace
+
     config = Config()
     derecha = to_frame(canonical_hand(), width=1280, height=720)
-    izquierda = to_frame(
-        mirrored_x(canonical_hand()),
-        width=1280,
-        height=720,
-        handedness=Handedness.LEFT,
-    )
     mitad = config.capture.static_frames // 2
     frames = tuple(
-        BufferedFrame(slot=derecha if indice < mitad else izquierda, luminance=LUZ)
+        BufferedFrame(
+            slot=replace(
+                derecha,
+                detected_handedness=(
+                    Handedness.RIGHT if indice < mitad else Handedness.LEFT
+                ),
+            ),
+            luminance=LUZ,
+        )
         for indice in range(config.capture.static_frames)
     )
 
     quality = evaluate_window(frames, SampleKind.STATIC, config)
 
-    assert quality.rejection is Rejection.MIXED_HANDEDNESS
-    assert quality.handedness is None
+    assert quality.rejection is None
+    assert quality.handedness is Handedness.RIGHT
 
 
 def test_una_mano_degenerada_se_rechaza_sin_dividir_por_cero() -> None:
@@ -508,3 +537,153 @@ def test_un_landmark_fuera_del_encuadre_no_se_recorta() -> None:
     x, y = preview_position(fuera, 1000, 500, mirrored=False)
 
     assert (x, y) == (1400, -100)
+
+
+# --------------------------------------------------------------------------- #
+# Bloque 4: la dinámica la delimita la máquina de estados
+# --------------------------------------------------------------------------- #
+
+
+def _trazo_y_reposo(movimiento: int, reposo: int) -> list[RawFrame]:
+    """Una mano quieta, que se mueve `movimiento` cuadros y se detiene."""
+    from lsm.synthetic import canonical_hand, to_frame, translated
+
+    base = canonical_hand()
+    quieta_antes = [
+        to_frame(translated(base, 400.0, 400.0), width=1280, height=720)
+    ] * 10
+    trazo = [
+        to_frame(translated(base, 400.0 + 12.0 * i, 400.0), width=1280, height=720)
+        for i in range(1, movimiento + 1)
+    ]
+    quieta = [trazo[-1]] * reposo
+    return [*quieta_antes, *trazo, *quieta]
+
+
+def test_la_muestra_dinamica_es_el_trazo_de_la_maquina_mas_su_reposo() -> None:
+    from lsm.capture import DelimitedStroke, delimit_dynamic_stroke
+    from lsm.segmentation import FrameThresholds
+
+    # Sin One Euro: su retraso corre el frame de partida uno (§4).
+    config = Config.model_validate({"smoothing": {"enabled": False}})
+    fps = float(config.capture.camera_fps)
+    umbrales = FrameThresholds.from_config(config, fps)
+    flujo = _trazo_y_reposo(
+        movimiento=20, reposo=umbrales.motion_confirm_low_frames + 10
+    )
+
+    trazo = delimit_dynamic_stroke(iter(flujo), config, fps)
+
+    assert isinstance(trazo, DelimitedStroke)
+    # Empieza en el frame de partida del movimiento (el último quieto, índice 9)
+    # y se entrega tras el reposo que lo cierra.
+    assert trazo.start == 9
+    assert trazo.end > trazo.start + trazo.stroke_frames
+    assert trazo.stroke_frames >= 20
+
+
+def test_si_la_mano_no_se_detiene_la_dinamica_no_se_guarda() -> None:
+    """Se acaba el flujo —el tope de tiempo— con el trazo en marcha: nunca más
+    un trazo truncado (Bloque 4)."""
+    from lsm.capture import delimit_dynamic_stroke
+
+    config = Config()
+    flujo = _trazo_y_reposo(movimiento=30, reposo=0)
+
+    assert (
+        delimit_dynamic_stroke(iter(flujo), config, 30.0) is Rejection.STROKE_NOT_CLOSED
+    )
+
+
+def test_un_trazo_que_no_termina_nunca_se_rechaza_por_largo() -> None:
+    from lsm.capture import delimit_dynamic_stroke
+    from lsm.segmentation import FrameThresholds
+
+    config = Config()
+    umbrales = FrameThresholds.from_config(config, 30.0)
+    flujo = _trazo_y_reposo(movimiento=umbrales.motion_max_frames + 20, reposo=0)
+
+    assert (
+        delimit_dynamic_stroke(iter(flujo), config, 30.0) is Rejection.STROKE_TOO_LONG
+    )
+
+
+def test_un_trazo_cortado_por_un_hueco_largo_se_rechaza_por_interrumpido() -> None:
+    """Paso 0: el motivo dice que se perdió la mano, no que no se detuvo."""
+    from lsm.capture import delimit_dynamic_stroke
+    from lsm.segmentation import FrameThresholds
+
+    config = Config()
+    umbrales = FrameThresholds.from_config(config, 30.0)
+    hueco_largo = [InvalidFrame(reason=InvalidReason.NO_HAND)] * (
+        umbrales.missing_frames_to_idle - 1
+    )
+    flujo: list[FrameSlot] = [*_trazo_y_reposo(movimiento=20, reposo=0), *hueco_largo]
+
+    assert (
+        delimit_dynamic_stroke(iter(flujo), config, 30.0)
+        is Rejection.STROKE_INTERRUPTED
+    )
+
+
+def test_un_trazo_demasiado_reconstruido_se_rechaza_por_exceso_de_relleno() -> None:
+    """Paso 0: la máquina cierra el trazo pero lo descarta por relleno."""
+    from lsm.capture import delimit_dynamic_stroke
+    from lsm.segmentation import FrameThresholds
+    from lsm.synthetic import canonical_hand, to_frame, translated
+
+    config = Config()
+    umbrales = FrameThresholds.from_config(config, 30.0)
+    base = canonical_hand()
+    flujo: list[RawFrame | InvalidFrame] = [
+        to_frame(translated(base, 400.0, 400.0), width=1280, height=720)
+    ] * 10
+    for i in range(1, 60):
+        mano = to_frame(
+            translated(base, 400.0 + 12.0 * i, 400.0), width=1280, height=720
+        )
+        # Tras entrar al candidato, uno de cada dos cuadros se pierde: la mitad
+        # del trazo sale interpolada.
+        flujo.append(
+            InvalidFrame(reason=InvalidReason.NO_HAND) if i > 20 and i % 2 else mano
+        )
+    ultimo = flujo[-1] if isinstance(flujo[-1], RawFrame) else flujo[-2]
+    flujo += [ultimo] * (umbrales.motion_confirm_low_frames + 10)
+
+    assert (
+        delimit_dynamic_stroke(iter(flujo), config, 30.0)
+        is Rejection.TOO_MUCH_INTERPOLATED
+    )
+
+
+def test_un_intento_rechazado_se_vuelve_a_segmentar_igual_que_en_vivo() -> None:
+    """`resegment_attempt` es la captura sin cámara: el mismo trazo, la misma
+    evaluación. Un intento que se perdió por un hueco sigue perdido con la
+    configuración con que se perdió."""
+    from lsm.capture import ResegmentedStroke, resegment_attempt
+    from lsm.segmentation import FrameThresholds
+
+    config = Config.model_validate({"smoothing": {"enabled": False}})
+    umbrales = FrameThresholds.from_config(config, 30.0)
+    bueno = tuple(
+        _trazo_y_reposo(movimiento=20, reposo=umbrales.motion_confirm_low_frames + 5)
+    )
+    resultado = resegment_attempt(bueno, config, 30.0)
+    assert isinstance(resultado, ResegmentedStroke)
+    assert resultado.stroke.start == 9
+    assert resultado.quality.accepted
+
+    cortado: tuple[FrameSlot, ...] = (
+        *_trazo_y_reposo(movimiento=20, reposo=0),
+        *[InvalidFrame(reason=InvalidReason.NO_HAND)] * 8,
+    )
+    assert resegment_attempt(cortado, config, 30.0) is Rejection.STROKE_INTERRUPTED
+
+
+def test_una_dinamica_que_acaba_en_movimiento_es_truncada() -> None:
+    from lsm.capture import is_truncated
+
+    config = Config()
+
+    assert is_truncated(tuple(_trazo_y_reposo(movimiento=20, reposo=0)), config)
+    assert not is_truncated(tuple(_trazo_y_reposo(movimiento=20, reposo=20)), config)

@@ -122,17 +122,20 @@ curl -sSL -o data/models/hand_landmarker.task \
 uv run lsm-capture calibrar --confirmado-por "tu nombre"
 ```
 
-Levanta la mano **derecha** y comprueba que el preview dice `RIGHT`. Si dice
-`LEFT`, cancela con `q`, invierte `hands.mediapipe_reports_mirrored_handedness`
-en `config.yaml` y repite.
+Levanta la mano **derecha** junto a tu hombro derecho, con la palma hacia la
+cámara, y déjala ahí. Arriba tiene que decir `entrada: SIN ESPEJAR`; entonces
+pulsa `S`. Si dice `ESPEJADA`, la cámara o su driver espejan la imagen por su
+cuenta: desactívalo en la configuración de la webcam y repite.
 
-**Este minuto no se salta**, y `grabar` se niega a abrir la cámara sin él. Si el
-ajuste está al revés no pasa nada visible: el modelo entrena igual de bien y la
-precisión es idéntica. El error solo aparece en la Fase 7, cuando la app web
-confunda cada seña con su espejo. Ninguna prueba automática lo detecta; solo un
-ojo humano. Ver `docs/adr/0007-cierre-de-captura.md`.
+Desde el ADR 0017 no se comprueba qué **nombre** le pone MediaPipe a la mano —ese
+nombre ya no decide el espejo del contrato, lo decide la mano que declaras con
+`--mano`— sino que la imagen llega al detector **sin espejar**. Es un error que
+no se ve: con la entrada espejada tu mano derecha se trataría como izquierda y
+todo el dataset saldría reflejado. Las calibraciones hechas antes del ADR 0017 no
+valen: `grabar` pide repetirla una vez.
 
-La calibración se invalida sola si cambias de cámara, de resolución o ese ajuste.
+**Este minuto no se salta**, y `grabar` se niega a abrir la cámara sin él.
+La calibración se invalida sola si cambias de cámara o de resolución.
 
 ### 4.3 Consentimiento, si vas a guardar video
 
@@ -153,7 +156,7 @@ Ensaya primero, sin ensuciar el dataset:
 
 ```bash
 uv run lsm-capture grabar --sesion-prueba --firmante s01 --sesion ensayo \
-  --luz-nivel INDOOR --luz-direccion FRONTAL --distancia MEDIUM
+  --mano derecha --luz-nivel INDOOR --luz-direccion FRONTAL --distancia MEDIUM
 ```
 
 Escribe en `data/raw/pruebas/`, que no entra al dataset. Es para encuadrar la
@@ -163,8 +166,15 @@ La sesión formal:
 
 ```bash
 uv run lsm-capture grabar --firmante s01 --sesion 2026-09-09-manana \
-  --luz-nivel INDOOR --luz-direccion FRONTAL --distancia MEDIUM
+  --mano derecha --luz-nivel INDOOR --luz-direccion FRONTAL --distancia MEDIUM
 ```
+
+**`--mano` es la mano con la que vas a firmar en toda la sesión** (ADR 0017). Es
+la que canoniza el contrato; lo que diga MediaPipe se guarda solo para
+diagnóstico, porque con la palma de lado cambia de opinión a mitad de una J. Para
+grabar con la otra mano, abre otra sesión. Si firmas con la mano contraria a la
+declarada, el preview pregunta **¿cambiaste de mano?** —solo pregunta, no cambia
+nada—.
 
 Las condiciones son obligatorias a propósito: anotarlas después, de memoria, no
 funciona (`docs/adr/0005-taxonomias-de-metadatos-de-captura.md`). **Varía luz y
@@ -173,6 +183,26 @@ mitad de las muestras.
 
 En el preview: **ESPACIO** guarda, `n`/`p` cambian de letra, `m` alterna entre
 estática y dinámica, `r` descarta la grabación en curso, `q` sale.
+
+**Una dinámica no se cierra con la tecla** (Bloque 4, ADR 0023). ESPACIO la
+**arma**; desde ahí haz la letra y **detén la mano al terminar**. La delimita la
+misma máquina de estados que usa la demo: la muestra empieza donde empieza el
+trazo que la máquina entregaría y termina cuando lo entrega, con el reposo que lo
+cerró incluido. Si en `capture.dynamic_max_ms` (6 s) la máquina no entrega un
+trazo cerrado, no se guarda nada y el preview dice por qué («no se cerro el
+trazo: deten la mano al terminar», o «trazo demasiado largo»). `r` cancela.
+
+**Un intento rechazado no se pierde** (Paso 0, ADR 0024): se guarda entero, en
+crudo y con el motivo, en `<LETRA>/rechazados/`, que el entrenamiento no lee. El
+preview lo dice («intento en rechazados/003.json»). Para saber cuántos saldrían
+enteros con la configuración de hoy, sin cámara:
+
+```bash
+uv run lsm-capture rechazados
+```
+
+No escribe nada: re-segmenta cada intento con la misma máquina y la misma
+evaluación que la captura, y cuenta por letra y motivo.
 
 La barra de calidad dice si la ventana serviría *ahora mismo*, y mide cosas
 opuestas según el modo:
@@ -183,6 +213,12 @@ opuestas según el modo:
 | dinámica | `arco` | el trazo ya **recorrió** lo suficiente |
 
 Guardar con la barra en rojo no se puede.
+
+Si se pierde la mano: en modo estático cualquier hueco impide guardar. En modo
+dinámico, desde el Bloque 2 (ADR 0021), un hueco corto —como mucho
+`segmentation.dynamic_max_gap_ms`, 150 ms— no lo impide: la muestra se guarda
+con el hueco tal como ocurrió, y al entrenar se rellena interpolando. Uno más
+largo, o demasiados frames rellenados, sí.
 
 La clase `NONE` **no es opcional** y es la que todo el mundo olvida: mano
 relajada, transiciones entre letras y gestos cotidianos. Sin ella el clasificador
@@ -204,6 +240,23 @@ comprueba que coinciden con las que se anotaron al grabar. Es la garantía de qu
 guardar landmarks crudos sirve para algo: si cambia la normalización, el dataset
 se re-deriva con un comando en vez de volver a citar a tres personas.
 
+La σ solo se compara en las muestras que la anotaron con la versión actual del
+contrato de features (esquema v4, `feature_spec_version`): las anteriores se
+revisan en todo lo demás —huecos, extracción— y se cuentan aparte.
+
+**Dinámicas truncadas** (Bloque 4). Las dinámicas grabadas antes del Bloque 4
+se cortaban en un tope de cuadros y muchas acaban con el trazo en marcha. Para
+dejarlas fuera del entrenamiento y la evaluación sin borrarlas:
+
+```bash
+uv run lsm-capture marcar-truncadas
+```
+
+Escribe `data/raw/truncadas.json` con las que acaban en movimiento y por qué;
+`lsm-train`, `lsm-eval` y `lsm-eval-dinamico` las excluyen al cargar. Borrar el
+archivo las devuelve. Conviene marcarlas **después** de grabar las dinámicas
+nuevas: con las 822 de hoy quedarían entre 20 y 38 por letra.
+
 ---
 
 ## 5. Entrenar y evaluar
@@ -211,12 +264,18 @@ se re-deriva con un comando en vez de volver a citar a tres personas.
 Ninguno de los dos necesita cámara ni MediaPipe.
 
 ```bash
-uv run lsm-train --sin-sintetico     # o: make train
-uv run lsm-eval  --sin-sintetico     # o: make eval
+uv run lsm-train --sin-sintetico           # o: make train
+uv run lsm-eval  --sin-sintetico           # o: make eval
+uv run lsm-eval-dinamico --sin-sintetico   # o: make eval-dinamico
 ```
 
-`lsm-train` exporta a `data/models/static_knn.json` y **no mide nada** a
-propósito: la precisión honesta la da `lsm-eval`.
+`lsm-train` exporta **dos** modelos y **no mide nada** a propósito: la precisión
+honesta la dan `lsm-eval` (estáticas) y `lsm-eval-dinamico` (dinámicas).
+
+| Modelo | Qué letras |
+|---|---|
+| `data/models/static_knn.json` | las 21 estáticas más `NONE` |
+| `data/models/dynamic_dtw.json` | J, K, Ñ, Q, X, Z. **LL y RR no**: su dirección canónica está pendiente de decisión humana (`docs/glosario-lsm.md`, PENDIENTE-HUMANO I) y el entrenamiento las cuenta como bloqueadas |
 
 `lsm-eval` escribe tres archivos en `data/models/eval/`:
 
@@ -247,15 +306,94 @@ La validación es **leave-one-signer-out**, nunca un split aleatorio de frames:
 frames consecutivos de la misma grabación son casi idénticos y repartirlos entre
 train y test mide memorización, no generalización.
 
+### 5.1 Las letras dinámicas
+
+`lsm-eval-dinamico` escribe `reporte-fase5.md` y `resultados-fase5.json` en
+`data/models/eval/`. Cuatro secciones: el resultado por letra con la
+configuración actual; el barrido `trajectory_weight × band_radius` con **la Z
+aparte**; las distancias con las que se fija `dtw.max_distance`; y la
+reproducción de cada grabación por la máquina de estados —cuántas dinámicas salen
+enteras, partidas o perdidas, y qué cambió en las estáticas—. Es el sustento del
+ADR 0016.
+
+Con el dataset de la Fase 1 tarda unos 70 minutos (la rejilla completa son
+36 puntos, y la reproducción pasa 3200 grabaciones por la máquina): el DTW es Python puro a
+propósito, porque es la implementación de referencia que TypeScript tiene que
+reproducir. Para una pasada rápida:
+
+```bash
+uv run lsm-eval-dinamico --rejilla rapido --sin-reproduccion
+```
+
+### 5.2 Mediciones de tolerancia a MediaPipe
+
+Sin cámara. Leen `data/diagnostico/` (las sesiones de `lsm-demo diagnosticar`) y
+`data/raw/`, y escriben un reporte en Markdown; son las que fijan los umbrales de
+la plausibilidad, el One Euro y el relleno de huecos (ADR 0026 a 0029):
+
+```bash
+# Paso 1: huecos por fase y por estado, score antes de cada pérdida, largo de
+# los huesos, elevación de las falanges, saltos de la palma, temblor por dedo.
+uv run lsm-medir --salida docs/mediciones/tolerancia.md tolerancia
+
+# Paso 2: qué fracción de cuadros invalida el filtro de plausibilidad, por letra.
+uv run lsm-medir --salida docs/mediciones/plausibilidad.md plausibilidad
+```
+
+`tolerancia` toma las dinámicas desde `--desde` (por defecto el 2026-09-29) y la
+A estática como control; ~30 s. `plausibilidad` recorre todo el dataset y los
+diagnósticos con la configuración de `config.yaml`: para medir otro umbral,
+`--config` con otra copia.
+
+```bash
+# Paso 6: ablación. Reproduce la máquina sobre el flujo crudo de cada sesión de
+# diagnóstico con cada componente (plausibilidad, One Euro, relleno ampliado)
+# solo y juntos, y cuenta por letra los intentos con el trazo entero, partido o
+# perdido. Una variante tarda varios minutos; se pueden pedir sueltas.
+uv run lsm-medir --salida docs/mediciones/ablacion.md ablacion
+uv run lsm-medir ablacion --variantes antes todo
+```
+
+```bash
+# Paso 3: barrido del One Euro. Temblor en reposo contra retraso y amplitud del
+# trazo en J, Ñ y Q. ~40 s por valor de d_cutoff.
+uv run lsm-medir --salida docs/mediciones/one-euro.md one-euro --d-cutoff 2
+```
+
+### 5.3 El One Euro a ojo 📷
+
+El barrido no encontró un punto que quite el temblor sin retrasar los trazos
+(ADR 0028); el filtro viene **encendido con el candidato `0.5,1,2`**, elegido
+por la ablación en vivo. Los modelos se entrenan con el mismo filtro y la demo
+rechaza un modelo entrenado con otro: si lo apagas o cambias sus valores en
+`config.yaml`, reentrena (`make train`). Para verlo en vivo, con el esqueleto
+crudo en gris y el filtrado en color encima:
+
+```bash
+uv run lsm-demo --mano derecha --comparar-one-euro --one-euro-params 0.5,1,2
+```
+
+`--comparar-one-euro` solo cambia el dibujo; la máquina sigue con lo que diga
+`smoothing.enabled`. `--one-euro off` lo apaga para la máquina y `--one-euro on`
+con otros `--one-euro-params` lo cambia; en los dos casos hace falta un modelo
+entrenado con ese mismo preprocesado. Los tres candidatos del ADR 0028 son
+`0.5,1,2` (el activo), `0.5,3,0.5` y `1,1,2`.
+
 ---
 
 ## 6. La demo
 
-Necesita cámara, MediaPipe y un modelo entrenado (`make train`):
+Necesita cámara, MediaPipe y los modelos entrenados (`make train`):
 
 ```bash
-uv run lsm-demo                          # 📷 sesión en vivo
+uv run lsm-demo --mano derecha           # 📷 sesión en vivo
 ```
+
+Carga `data/models/static_knn.json` y, si existe, `data/models/dynamic_dtw.json`
+(`--modelo` y `--modelo-dinamico` para otras rutas). Sin el dinámico avisa y
+sigue: las estáticas se deletrean igual y los trazos salen como rechazo en vez
+de caer al clasificador estático. Una letra que sale por el camino dinámico
+lleva `(trazo)` en el mensaje del HUD.
 
 Sin `--extra capture` instalado, imprime el mismo aviso que `make setup-capture`
 y sale con código 1: el resto del proyecto corre sin esas dependencias y la
@@ -329,8 +467,8 @@ siguiente.
 ### 6.1 Medir la tasa de cuadros 📷
 
 ```bash
-uv run lsm-demo --medir-fps                    # 60 s y vuelca el resumen
-uv run lsm-demo --medir-fps --medir-segundos 20
+uv run lsm-demo --mano derecha --medir-fps                    # 60 s
+uv run lsm-demo --mano derecha --medir-fps --medir-segundos 20
 # o: make medir-fps ARGS="--medir-segundos 20"
 ```
 
@@ -410,9 +548,210 @@ vivo** arriba a la derecha del HUD, promediados sobre los últimos
 demo tarda en confirmar» y «la tubería va a 9 fps» se ven exactamente igual en
 pantalla.
 
+### 6.2 Diagnosticar pérdidas de tracking 📷
+
+Para saber **por qué** se pierde la mano a mitad de una letra dinámica (Fase 5.1,
+Bloque 0). Una sesión guiada pide cada una de las ocho dinámicas diez veces:
+
+```bash
+uv run lsm-demo diagnosticar --mano derecha --iluminacion habitual
+uv run lsm-demo diagnosticar --mano derecha --iluminacion lampara
+# o: make diagnostico ARGS="--iluminacion habitual"
+```
+
+**Prueba de reposo.** Antes de las letras la sesión pide cuatro posturas con la
+mano quieta: una estática (la A), y la K, la X y la Q en su posición inicial.
+Cada una se arranca con **ESPACIO**, dura `diagnostics.rest_ms` (10 s) y avanza
+sola; **BACKSPACE** la reinicia. El reporte añade la sección 6: velocidad de la
+mano quieta en unidades por segundo (p50 / p95 / máx), por pares de cuadros y
+contra el cuadro de hace `segmentation.velocity_window_ms` (100 ms) —la que usa la
+máquina desde la v5—, y qué fracción supera `velocity_threshold_per_s` y
+`motion_threshold_per_s`. Cuenta el último intento de cada postura, sin sus
+primeros `diagnostics.rest_settle_ms` (1 s), en que la mano se acomoda. Si te
+mueves a mitad de una postura, reiníciala: el reporte no puede distinguir un
+ajuste de la mano de su temblor. La sección 6.1 mide la misma grabación de
+varias formas —con los 21 landmarks o solo con muñeca y nudillos
+(`diagnostics.stable_landmarks`), y con cada ventana de
+`diagnostics.rest_windows_ms` (100, 150 y 200 ms)— para comparar variantes sin
+volver a grabar. Para hacer solo esa prueba, o solo las letras:
+
+```bash
+uv run lsm-demo diagnosticar --mano derecha --iluminacion habitual --solo-reposo
+uv run lsm-demo diagnosticar --mano derecha --iluminacion habitual --sin-reposo
+```
+
+Para diagnosticar solo algunas letras, `--letras X,ENIE,Q`. Admite también
+estáticas (`--letras A,N,I`): cuando una letra no sale en vivo pero sí en la
+evaluación, la sesión guarda el flujo para ver sin cámara qué decidió la
+máquina y con qué confianza.
+
+En pantalla, abajo, dice qué letra hacer y cuántas van. **ESPACIO** da la
+repetición por hecha, **BACKSPACE** la descarta y la vuelve a pedir, **q**
+termina (lo registrado hasta ese momento se escribe igual). Hacer cada letra
+como en un deletreo normal, con la mano quieta un momento antes y después.
+
+La sección 5.1 del reporte da, por letra, los intentos con el trazo entero,
+partido o perdido, la latencia entre el último cuadro en movimiento y la
+entrega del trazo (p50 / p90 / máx, en ms), y cuántos trazos llegaron con algún
+hueco rellenado por interpolación (Bloque 2, ADR 0021).
+
+Al salir escribe en `data/diagnostico/<fecha>-<iluminacion>/`:
+
+| Archivo | Qué es |
+|---|---|
+| `diagnostico.md` | el reporte: detección dentro de los trazos contra mano quieta, huecos en frames y ms, correlación de las pérdidas con velocidad y luminancia, fps reales sin cuadros duplicados, y una fila por repetición |
+| `diagnostico.json` | lo mismo más cada cuadro registrado, para rehacer el análisis |
+| `flujo.json` | los landmarks de la sesión, para reproducir sus huecos sin cámara |
+
+`data/` no se versiona: esos archivos llevan landmarks de quien firma.
+
+Cualquier sesión en vivo se puede instrumentar igual, deletreando libremente:
+`uv run lsm-demo --mano derecha --diagnostico habitual`.
+
+Los parámetros del detector que se diagnostican están en la sección `hands` de
+`config.yaml` y quedan anotados en la cabecera de cada reporte. MediaPipe Tasks
+no expone un score de presencia: el reporte registra si hubo mano, el motivo del
+frame inválido y el score de lateralidad, que es el único número que devuelve.
+
+Desde Windows, como la demo en vivo (ver 6.1):
+
+```powershell
+& $HOME\lsm-win\Scripts\python.exe -m lsm.cli.demo diagnosticar --iluminacion habitual
+```
+
+**Barrido de umbrales de MediaPipe** (Paso 5, ADR 0030). `--presencia` y
+`--tracking` cambian `hands.min_hand_presence_confidence` y
+`hands.min_tracking_confidence` para esa sesión, y quedan en los metadatos del
+reporte junto con la plausibilidad, el relleno y el One Euro. Una sesión por par,
+misma luz, solo X, Ñ y Q:
+
+```powershell
+foreach ($p in @("0.5 0.5", "0.4 0.35", "0.3 0.2")) {
+  $pres, $trk = $p.Split(" ")
+  & $HOME\lsm-win\Scripts\python.exe -m lsm.cli.demo diagnosticar --mano derecha `
+    --iluminacion habitual --letras X,ENIE,Q --sin-reposo `
+    --presencia $pres --tracking $trk
+}
+```
+
+Después, sin cámara, la tabla por par y letra (detección durante el trazo,
+implausibles, trazos enteros):
+
+```bash
+uv run lsm-medir --salida docs/mediciones/mediapipe.md mediapipe
+```
+
+### 6.3 Medir la cámara: formato y resolución 📷
+
+Para encontrar la configuración que entrega más cuadros **nuevos** por segundo
+(Fase 5.1, Bloque 1). La webcam de referencia entregaba 29.5 fps de los que solo
+16.4 eran nuevos: el resto repetía el cuadro anterior (ADR 0017).
+
+```bash
+uv run lsm-demo medir-camara                    # solo la cámara, 8 s por configuración
+uv run lsm-demo medir-camara --con-deteccion    # con MediaPipe en el bucle, como la demo
+```
+
+Prueba cada combinación de backend (`auto`, `MSMF`, `DSHOW`), formato (el del
+driver o `MJPG`) y resolución (1280x720 y 640x480), descartando antes los
+primeros cuadros, que llegan lentos. No hace falta hacer nada delante de la
+cámara. Escribe `data/diagnostico/camara-<fecha>.md` con una tabla ordenada de
+mejor a peor por **fps nuevos**; la de arriba es la candidata para `capture.backend`,
+`capture.fourcc`, `capture.frame_width` y `capture.frame_height` en `config.yaml`.
+
+**Exposición manual.** Con la exposición automática ninguna configuración pasó
+de ~16.6 fps nuevos (ADR 0017). Para barrer exposiciones fijas sobre la
+configuración de `config.yaml`:
+
+```bash
+uv run lsm-demo medir-camara --exposicion=-5,-6,-7,-8
+```
+
+Con `=`: sin él, `-5` se lee como otra opción. En Windows los valores suelen ser
+log2 de segundos (-6 ≈ 1/64 s). La tabla añade la luminancia media: si un valor
+sube los fps pero deja la imagen demasiado oscura, no sirve sin más luz. El
+elegido va a `capture.exposure` (hoy -5, ADR 0017).
+
+**La columna «aceptado por el driver» no es confiable para la exposición.** Con
+la webcam de referencia en MSMF dijo `exp -5 (auto 0)` en todas las filas
+mientras la luminancia bajaba de 0.44 a 0.06: el driver sí aplicaba cada valor,
+pero lee de vuelta otro. No la uses para decidir; la luminancia y los fps son
+lo que se mide de verdad.
+
+Barre de día **y** con la luz con la que vas a usar la demo: con luz de día todas
+las exposiciones, la automática incluida, dieron ~28 fps nuevos, así que de día
+el barrido no discrimina. Los 16.6 fps de la primera medición eran la exposición
+automática alargándose con poca luz.
+
+Las filas de `MSMF` y `DSHOW` solo funcionan en Windows. Desde Windows, como la demo:
+
+```powershell
+& $HOME\lsm-win\Scripts\python.exe -m lsm.cli.demo medir-camara
+```
+
+**Descarte de repetidos.** Con `capture.drop_duplicate_frames` (activado por
+defecto) la cámara ya no entrega a MediaPipe los cuadros que repiten al anterior;
+la tasa que ven la demo y la captura es la de cuadros nuevos. El sondeo los mide
+sin descartar, porque lo que quiere es contarlos.
+
 ---
 
-## 7. Cuando algo falla
+## 7. Texto a señas 🖼️
+
+La dirección inversa: escribes y ves las señas. No necesita cámara ni MediaPipe,
+pero sí Pillow y OpenCV (`make setup-capture`) para la ventana.
+
+```bash
+uv run lsm-signs reproducir "hola mundo"
+# o: make signs TEXTO="hola mundo"
+```
+
+Se abre una ventana: la seña a la izquierda; la letra, su descripción del
+glosario, el estado (`REPRODUCIENDO` / `PAUSA` / `FIN`) y la barra de progreso
+a la derecha; el texto completo abajo con el símbolo actual resaltado. `"ll"`
+y `"rr"` son un solo símbolo; los acentos se quitan; `ñ` es `Ñ`. Dígitos y
+puntuación se rechazan con la lista exacta.
+
+**Controles:** `ESPACIO` pausa, `n`/`p` siguiente/anterior, `r` reinicia,
+`+`/`-` velocidad, `q` sale. Las duraciones viven en `config.yaml`, sección
+`signs`: una letra estática se sostiene `static_hold_ms`; una dinámica,
+`duracion_ms` (del manifest) `× dynamic_loops` — con los valores por defecto,
+~5 s.
+
+### 7.1 Regenerar los assets
+
+Los 29 assets de `assets/signs/` están versionados y se dibujan desde el
+dataset propio, nunca de internet (`docs/adr/0014-assets-como-esqueleto-del-dataset-propio.md`).
+Para regenerarlos tras regrabar:
+
+```bash
+uv run lsm-signs render --revisor "tu nombre"
+# o: make signs-render REVISOR="tu nombre"
+```
+
+Elige por letra la muestra más típica de `data/raw` (mano derecha si la hay) y
+escribe `manifest.json`. Las revisiones ya hechas se conservan si la muestra
+elegida no cambió; si cambió, la letra vuelve a `pendiente` y hay que mirarla
+otra vez contra `docs/glosario-lsm.md` §3 y ponerla en `coincide` a mano.
+
+### 7.2 Verificar
+
+```bash
+uv run lsm-signs verificar
+# o: make signs-verificar
+```
+
+Exige 29 letras, archivos presentes, dinámicas en GIF con los frames que dice
+`duracion_ms`, cero deriva contra el glosario y todas las revisiones en
+`coincide`. Es lo mismo que exige `tests/test_signs_manifest.py` en CI.
+
+La revisión registrada es contra la descripción del glosario, no una
+validación por persona usuaria de LSM o intérprete: ese pendiente sigue
+abierto (`docs/adr/0014-assets-como-esqueleto-del-dataset-propio.md`).
+
+---
+
+## 8. Cuando algo falla
 
 ### `ModuleNotFoundError: No module named 'lsm'`
 
@@ -465,7 +804,7 @@ esperando no lo lee nadie, así que son rechazos y no avisos.
 
 ---
 
-## 8. Dónde seguir leyendo
+## 9. Dónde seguir leyendo
 
 En este orden:
 

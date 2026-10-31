@@ -8,7 +8,6 @@ importar MediaPipe en ningún módulo.
 
 from __future__ import annotations
 
-import importlib
 import json
 import sys
 from dataclasses import dataclass
@@ -151,7 +150,7 @@ def test_ningun_modulo_del_paquete_importa_mediapipe() -> None:
     cerca está del hardware, así que es donde una importación descuidada rompería
     esto sin que nadie lo notara hasta que fallara CI.
     """
-    for module in (
+    modulos = (
         "lsm.capture",
         "lsm.classifiers.base",
         "lsm.classifiers.dummy",
@@ -173,12 +172,30 @@ def test_ningun_modulo_del_paquete_importa_mediapipe() -> None:
         "lsm.synthetic",
         "lsm.types",
         "lsm.vocabulary",
-    ):
-        importlib.import_module(module)
+        "lsm.hand_check",
+        "lsm.tracking_diagnostics",
+        "lsm.classifiers.dynamic_dtw",
+        "lsm.classifiers.registry",
+        "lsm.cli.evaluate_dynamic",
+    )
 
-    assert "mediapipe" not in sys.modules
-    assert "cv2" not in sys.modules
-    assert "numpy" not in sys.modules
+    # En un proceso limpio: otros tests de la suite importan `cv2` y `numpy` de
+    # verdad (los de la cámara, cuando están instaladas), y comprobarlo sobre el
+    # `sys.modules` compartido haría depender el resultado del orden.
+    import subprocess
+
+    guion = (
+        "import importlib, sys\n"
+        f"for m in {modulos!r}:\n"
+        "    importlib.import_module(m)\n"
+        "fuera = [m for m in ('mediapipe', 'cv2', 'numpy') if m in sys.modules]\n"
+        "print(','.join(fuera))\n"
+    )
+    resultado = subprocess.run(
+        [sys.executable, "-c", guion], capture_output=True, text=True, check=True
+    )
+
+    assert resultado.stdout.strip() == ""
 
 
 def test_el_detector_real_satisface_el_protocolo() -> None:
@@ -407,3 +424,30 @@ def test_las_dimensiones_del_cuadro_viajan_con_el_frame() -> None:
     assert isinstance(slot, RawFrame)
     assert (slot.width, slot.height) == (640, 480)
     assert slot.aspect_ratio == pytest.approx(640 / 480)
+
+
+def test_con_reloj_real_las_marcas_siguen_al_reloj_y_nunca_se_repiten() -> None:
+    """ADR 0017: tras descartar repetidos, el intervalo real (~65 ms) doblaba al
+    nominal (33 ms) y el rastreador perdía la mano. Con `clock`, las marcas son
+    las del reloj; si el reloj no avanza, suben de uno en uno, porque el modo
+    VIDEO rechaza una marca repetida."""
+    lecturas = iter([10.0, 10.065, 10.065, 10.2])
+    detector = _detector(clock=lambda: next(lecturas))
+
+    marcas = []
+    for _ in range(4):
+        detector._elapsed_ms = detector._next_timestamp()
+        marcas.append(detector.timestamp_ms)
+
+    assert marcas == [10000, 10065, 10066, 10200]
+
+
+def test_sin_reloj_las_marcas_son_el_contador_reproducible() -> None:
+    detector = _detector(frame_interval_ms=33)
+
+    marcas = []
+    for _ in range(3):
+        detector._elapsed_ms = detector._next_timestamp()
+        marcas.append(detector.timestamp_ms)
+
+    assert marcas == [33, 66, 99]

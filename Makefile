@@ -4,7 +4,7 @@
 
 UV ?= uv
 
-.PHONY: help setup setup-capture model calibrar verify test test-nucleo lint format golden docker-test capture train eval demo medir-fps
+.PHONY: help setup setup-capture model calibrar verify test test-nucleo lint format golden docker-test capture train eval eval-dinamico demo medir-fps diagnostico medir-camara signs signs-render signs-verificar
 
 help:
 	@echo "setup        instala dependencias con uv"
@@ -22,6 +22,11 @@ help:
 	@echo "capture        sesion de captura; pasa ARGS=..."
 	@echo "verify         relee data/raw y re-deriva las features"
 	@echo "medir-fps      mide la tasa de cuadros del bucle en vivo (60 s)"
+	@echo ""
+	@echo "Texto a senas (sin camara; necesita Pillow y OpenCV: setup-capture):"
+	@echo "signs            reproduce un texto; pasa TEXTO=\"hola mundo\""
+	@echo "signs-render     regenera assets/signs desde data/raw; pasa REVISOR=..."
+	@echo "signs-verificar  manifest completo y revisado"
 
 setup:
 	$(UV) sync
@@ -103,9 +108,12 @@ capture:
 verify:
 	$(UV) run lsm-capture verificar
 
-# Entrena static_knn sobre las 21 letras estaticas mas NONE y exporta el modelo
-# a data/models/static_knn.json. Las 8 letras dinamicas quedan fuera hasta la
-# Fase 5. No mide precision a proposito: eso es `make eval`.
+# Entrena los dos clasificadores y exporta dos modelos:
+#   data/models/static_knn.json   21 letras estaticas mas NONE
+#   data/models/dynamic_dtw.json  las dinamicas con direccion decidida (Fase 5)
+# LL y RR se cuentan como BLOQUEADAS y no tienen plantilla: su direccion
+# canonica esta pendiente de decision humana (docs/glosario-lsm.md).
+# No mide precision a proposito: eso es `make eval` y `make eval-dinamico`.
 #
 # Mientras data/raw este vacio usa un corpus SINTETICO y lo dice en pantalla y
 # dentro del propio archivo. Para exigir dataset real: ARGS="--sin-sintetico".
@@ -130,6 +138,16 @@ train:
 # dataset dan los mismos bytes, que es lo que permite comparar dos calibraciones.
 eval:
 	$(UV) run lsm-eval $(ARGS)
+
+# Reporte de la Fase 5 en data/models/eval/reporte-fase5.md: DTW con
+# leave-one-signer-out por letra, barrido trajectory_weight x band_radius con la
+# Z aparte, distribucion de distancias para dtw.max_distance, y reproduccion de
+# cada grabacion por la maquina de estados (enteras / partidas / perdidas).
+# Tarda ~70 min con el dataset de la Fase 1. Para una pasada rapida:
+#
+#   make eval-dinamico ARGS="--rejilla rapido --sin-reproduccion"
+eval-dinamico:
+	$(UV) run lsm-eval-dinamico $(ARGS)
 
 # Demo en vivo: senas -> texto. Necesita camara, MediaPipe y un modelo
 # entrenado (`make train`). Controles: bajar la mano cierra la palabra,
@@ -160,3 +178,33 @@ demo:
 # se mide es la tuberia completa, clasificador incluido.
 medir-fps:
 	$(UV) run lsm-demo --medir-fps $(ARGS)
+
+# Sesion guiada de diagnostico de perdidas de tracking (Fase 5.1): pide cada
+# letra dinamica N veces y escribe el reporte en data/diagnostico/. Camara.
+#   make diagnostico ARGS="--iluminacion habitual"
+diagnostico:
+	$(UV) run lsm-demo diagnosticar $(ARGS)
+
+# Prueba backend x formato x resolucion de la camara y reporta los fps de
+# cuadros nuevos (sin repetidos). Fase 5.1, Bloque 1. Camara.
+medir-camara:
+	$(UV) run lsm-demo medir-camara $(ARGS)
+
+# --------------------------------------------------------------------------- #
+# Texto -> senas (Fase 4). Sin camara.
+# Ver docs/adr/0014-assets-como-esqueleto-del-dataset-propio.md
+# --------------------------------------------------------------------------- #
+
+TEXTO ?= hola
+REVISOR ?= $(USER)
+
+signs:
+	$(UV) run lsm-signs reproducir "$(TEXTO)"
+
+# Regenera los 29 assets desde el dataset propio. Conserva las revisiones cuya
+# muestra de origen no cambio; las demas vuelven a "pendiente".
+signs-render:
+	$(UV) run lsm-signs render --revisor "$(REVISOR)"
+
+signs-verificar:
+	$(UV) run lsm-signs verificar

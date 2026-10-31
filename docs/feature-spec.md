@@ -1,6 +1,32 @@
-# Especificación de Features — v1
+# Especificación de Features — v4
 
-**`FEATURE_SPEC_VERSION = 1`**
+**`FEATURE_SPEC_VERSION = 4`**
+
+> **v4** (2026-09-29, bloque de tolerancia a MediaPipe,
+> `docs/adr/0034-bloque-de-tolerancia-v4.md`): tres cambios en una sola versión,
+> con los golden regenerados una vez. La **plausibilidad anatómica** (§0.4)
+> invalida los frames imposibles antes del relleno; el **filtro One Euro** (§4)
+> suaviza los landmarks crudos con el dt real; y **δ_t = ln(m_t / m_0)**, la
+> profundidad relativa, es la componente 45 de `g_t` (§3.1, §3.3). Cada uno
+> tiene su interruptor en `config.yaml` para medirlo por separado; el modelo
+> exportado declara el preprocesado con que se entrenó y el runtime rechaza uno
+> distinto. Modelos v3 rechazados al cargar; hay que reentrenar.
+
+> **v3** (2026-09-28, `docs/adr/0020-escala-y-rotacion-con-la-palma-de-canto.md`):
+> la escala del paso 4 es el **tamaño de palma** y no la distancia muñeca →
+> nudillo 9, que se colapsa con la palma de canto (en la X quedaba en 0.17 del
+> tamaño real). El ángulo del paso 5 se **sostiene** desde el último frame
+> fiable mientras la palma está de canto, con histéresis, y una secuencia sin
+> ningún frame fiable se rechaza (`PALM_EDGE_ON`). Las estáticas no se colapsan
+> nunca (s/palma ≥ 0.702): para ellas solo cambia el divisor del paso 4.
+> Modelos v2 rechazados al cargar; hay que reentrenar.
+
+> **v2** (2026-09-26, `docs/adr/0017-diagnostico-de-tracking.md`): la lateralidad
+> que entra al paso 2 es la **mano declarada** de la sesión, no la etiqueta que el
+> detector pone a cada frame. Las cuentas de los §1 a §6 no cambian; cambia de
+> dónde sale la entrada `handedness`, y un modelo v1 se entrenó con la otra. El
+> modelo exportado deja de llevar `handedness_convention` y lleva
+> `detector_input = "UNMIRRORED"` (§0.3).
 
 Este documento es un **contrato**. Define la transformación exacta desde los
 landmarks crudos de MediaPipe hasta el vector de características que consumen los
@@ -42,22 +68,77 @@ MediaPipe Hands entrega 21 landmarks por mano, cada uno con `(x, y, z)`:
 ### 0.2 Metadatos requeridos por frame
 
 - `width`, `height` del frame en píxeles
-- `handedness` ∈ `{LEFT, RIGHT}` y su score
+- `handedness` ∈ `{LEFT, RIGHT}`: **la mano declarada** de la sesión (v2). La
+  declara quien firma al abrir la captura o la demo (`--mano`) y es la misma en
+  todos los frames. La etiqueta del detector viaja aparte, como
+  `detected_handedness` con su score, y **no entra en ningún paso**: con la palma
+  de lado MediaPipe cambia de opinión a mitad de un trazo —217 veces en una
+  sesión de diagnóstico—, y cada cambio espejaba la mano de un frame al
+  siguiente (ADR 0017).
 - `detection_score`
+- `timestamp_ms` (opcional, ADR 0018): milisegundos de un reloj monótono con
+  origen arbitrario, el mismo que recibe el detector. Lo llevan todos los frames
+  de un flujo o ninguno, y crece estrictamente. **No entra en los §1 a §3.** Un
+  frame sin marca vale `índice · 1000 / fps` a la tasa nominal
+  (`lsm.timing.frame_times_ms`).
 
 ### 0.3 Convenciones obligatorias de captura
 
 > **MediaPipe recibe siempre el frame sin espejar.** El espejado del preview (que se
 > hace por comodidad del usuario) ocurre únicamente en la capa de visualización. Si
-> se alimenta a MediaPipe la imagen espejada, la lateralidad reportada se invierte y
-> el paso 2 de esta especificación corrompe el vector de forma silenciosa.
+> se alimenta a MediaPipe la imagen espejada, la mano declarada derecha llega con la
+> geometría de una izquierda, el paso 2 la canoniza hacia el reflejo y el vector se
+> corrompe de forma silenciosa. Desde la v2 es **esto** lo que se verifica
+> (`lsm-capture calibrar`, geométricamente: la mano derecha levantada junto al
+> hombro derecho tiene que aparecer en la mitad izquierda de la imagen) y lo que
+> el modelo exportado declara en `detector_input`.
 
 - Si se detectan varias manos, se usa la de mayor `detection_score`. El alfabeto
   dactilológico de LSM es monomanual.
 - Si no se detecta ninguna mano, el frame se marca **inválido**. Los frames
   inválidos no se interpolan: interrumpen la secuencia.
+- **Excepción: los huecos cortos se rellenan** (SEGMENTATION_SPEC_VERSION 7, ADR
+  0021; ampliada en el Paso 4, ADR 0029, que entra con el bloque de tolerancia en
+  la versión siguiente). Una racha de frames inválidos —sin mano, score bajo o
+  `IMPLAUSIBLE` (§0.4)— entre dos frames válidos se rellena interpolando los
+  **landmarks crudos** —antes del paso 1— si dura como mucho el límite del estado
+  en que empieza: `segmentation.dynamic_max_gap_ms` en DYNAMIC_CANDIDATE,
+  `tracking_max_gap_ms` en TRACKING y `stable_max_gap_ms` en STABLE (0 = no se
+  rellena); en IDLE y EMIT, nunca. En las muestras guardadas, el límite es el del
+  trazo en una dinámica y el de STABLE en una estática. En vivo, mientras el hueco
+  está abierto la máquina **sostiene** el último frame válido: no cuenta ausencia
+  ni decide nada, y va hasta ese límite por detrás:
 
-> **Nota (no altera ningún paso ni la versión del spec).** Lo anterior dice qué
+  ```
+  n       = frames del hueco
+  t_k     = k / (n + 1),  k = 1 … n
+  p_{k,i} = a_i + (b_i − a_i) · t_k         # x, y, z de cada landmark, en ese orden de operaciones
+  ```
+
+  con `a` el último frame válido antes del hueco y `b` el primero después. Los
+  frames rellenados heredan la resolución y la mano de `a`, toman como scores el
+  menor de los dos extremos y no tienen `detected_handedness`. Condiciones:
+
+  - la mano declarada y la resolución coinciden en `a` y `b`; si no, no se
+    rellena;
+  - un hueco más largo que el máximo no se rellena y corta la secuencia, como
+    siempre;
+  - en una muestra, los inválidos del principio y del final no se rellenan: se
+    recortan;
+  - si los frames interpolados superan `segmentation.dynamic_max_interpolated_fraction`
+    de la secuencia resultante (con `>`), la secuencia se rechaza; en vivo, un
+    trazo así se descarta y una ventana estable así no se clasifica todavía
+    (espera a crecer, sin cooldown).
+
+  La implementación es `lsm.gaps` (relleno) y `segmentation.run_segmentation`
+  (sostén); los casos normativos son los `gap_cases` de `golden_features.json`,
+  que se amplían con el sostén al regenerarse al cerrar el bloque.
+
+> **Nota — desde la v2 solo afecta a `detected_handedness`**, que es diagnóstico:
+> la etiqueta ya no llega al paso 2. Se conserva el texto porque la etiqueta sigue
+> sirviendo para el aviso «¿cambiaste de mano?» y para el diagnóstico de tracking.
+>
+> Lo anterior dice qué
 > imagen recibe el detector. Qué etiqueta **devuelve** es otra cosa, y en MediaPipe
 > las dos no coinciden: determina la lateralidad *asumiendo que la imagen está
 > espejada*, que es como se ve una persona en una cámara frontal. Alimentado sin
@@ -72,6 +153,53 @@ MediaPipe Hands entrega 21 landmarks por mano, cada uno con `(x, y, z)`:
 > paso 2 canoniza todas las muestras hacia la mano equivocada, el vector queda
 > coherente consigo mismo y el modelo entrena sin quejarse. Ver
 > `docs/adr/0006-deteccion-de-manos-y-captura.md`.
+
+### 0.4 Plausibilidad anatómica (v4, ADR 0027)
+
+> **Versión.** Forma parte del bloque de tolerancia a MediaPipe (plausibilidad,
+> One Euro del §4 y δ), `FEATURE_SPEC_VERSION` 4. Los golden la cubren en
+> `plausibility_cases`, con los parámetros en cada caso.
+
+Antes que nada —antes del relleno de huecos del §0.3 y del filtro del §4—, cada
+frame válido se juzga contra los anteriores del mismo flujo. Los que no pasan se
+convierten en **inválidos** con motivo `IMPLAUSIBLE` y se tratan como un frame
+sin mano: no se corrigen.
+
+Sea `q` el frame tras los pasos 1 y 2 **conservando z** (`z · a`), `t` su tiempo
+en ms (`timestamp_ms`, o `índice · 1000 / fps`), y
+
+```
+P       = los segmentos de palma del §1, paso 4
+palma3  = max_{(a,b) ∈ P} ‖q_a − q_b‖                      # 3D
+L_k     = ‖q_hijo − q_padre‖ / palma3,  k = 1 … 20          # BONES, en su orden
+c       = media de q_0, q_5, q_9, q_13, q_17, en 2D          # centro de la palma
+palma2  = la palma del paso 4 (2D)
+```
+
+Estado: `R`, los `L` de los últimos `bone_reference_frames` frames **aceptados**;
+`U = (c, palma2, t)` del último aceptado; `r0`, el tiempo del primer rechazo de la
+racha en curso. Si `palma3 < 1e-6` el frame no se juzga ni entra en `R`.
+
+```
+motivo = ninguno
+si |R| = bone_reference_frames:
+    para k = 1 … 20:  si |L_k − mediana(R_k)| > bone_max_deviation → BONE
+si motivo = ninguno y max_mcp_dorsal_deg ≠ null:
+    si max(elevación dorsal MCP) > max_mcp_dorsal_deg → JOINT
+si motivo = ninguno y U existe:
+    v = ‖c − c_U‖ / ((palma2 + palma2_U) / 2) · 1000 / (t − t_U)
+    si v > max_palm_speed_per_s → JUMP
+
+si motivo ≠ ninguno:
+    si r0 no existe: r0 = t
+    si t − r0 < reset_after_ms: el frame es INVÁLIDO (IMPLAUSIBLE, motivo); fin
+    vaciar R y U                     # la referencia ya no describe a esta mano
+r0 = ninguno;  añadir L a R;  U = (c, palma2, t)
+```
+
+La mediana de una cantidad par es la media de los dos centrales. La elevación
+dorsal es `landmark_stats.mcp_dorsal_elevation`; hoy está desactivada
+(`null`). Los frames sin mano no reinician nada.
 
 ---
 
@@ -94,6 +222,10 @@ p_i.z ←  p_i.z * a
 ```
 
 ### Paso 2 — Canonicalización de lateralidad
+
+`handedness` es la **mano declarada** (§0.2), no la que diga el detector. Nunca
+se infiere ni se vota: una votación sobre la etiqueta del detector fallaría justo
+en las letras con la palma de lado y volcaría el trazo entero sin ningún síntoma.
 
 Todas las muestras se llevan a una mano derecha canónica. Esto evita duplicar el
 dataset y permite que una persona zurda use un modelo entrenado por diestros.
@@ -119,29 +251,56 @@ Tras este paso `p_0 = (0, 0, 0)`.
 
 ### Paso 4 — Escala
 
-Se usa la distancia muñeca → nudillo del dedo medio como unidad. Es estable frente
-a la flexión de los dedos, a diferencia de cualquier distancia que involucre una
-punta.
+Se usa el **tamaño de palma** como unidad (v3): la mayor de las distancias 2D entre
+la muñeca y los cuatro nudillos, y entre el nudillo del índice y el del meñique.
+No involucra ninguna punta, así que es estable frente a la flexión de los dedos, y
+no se colapsa con la palma de canto: la palma es aproximadamente plana y muñeca →
+nudillo 9 y nudillo 5 → nudillo 17 son casi perpendiculares, así que al girarla no
+pueden encogerse las dos a la vez.
 
 ```
-s = sqrt(p_9.x² + p_9.y²)          # norma 2D, ignora z
+P = ( (0,5), (0,9), (0,13), (0,17), (5,17) )      # en este orden
+m = max_{(a,b) ∈ P} sqrt((p_a.x − p_b.x)² + (p_a.y − p_b.y)²)     # 2D, ignora z
 
-si s < 1e-6:
+si m < 1e-6:
     frame INVÁLIDO — descartar
 
-p_i ← p_i / s    para todo i
+p_i ← p_i / m    para todo i
+
+s = sqrt(p_9.x² + p_9.y²)       # antes de dividir: la escala de hasta la v2
+r = s / m                       # qué tan de frente está la palma; lo usa el paso 5
 ```
 
-Tras este paso `‖p_9‖₂ = 1` en el plano XY.
+Hasta la v2 la escala era `s`, muñeca → nudillo 9. Sigue calculándose porque el
+paso 5 necesita `r`, y porque el metadato de distancia a la cámara
+(`mean_scale_px`) se calibró con ella; ya no divide nada.
 
 ### Paso 5 — Rotación en el plano XY
 
 Alinea el eje de la palma con el eje +Y. Da tolerancia a la inclinación de la
 muñeca.
 
+Desde la v3 el ángulo **se decide sobre la secuencia**, porque con la palma de
+canto el de un frame suelto es ruido (40° de desviación con la mano quieta en la
+X, ADR 0020). En dos pasadas:
+
 ```
-θ = atan2(p_9.y, p_9.x)
-φ = π/2 - θ
+# 1. Qué frames son fiables, con histéresis sobre r (paso 4):
+fiable_{-1} = verdadero
+fiable_t    = falso           si r_t <  off        # features.rotation_off_ratio = 0.45
+              verdadero       si r_t ≥  on         # features.rotation_on_ratio  = 0.6
+              fiable_{t−1}    si no
+
+# 2. El ángulo de cada frame:
+θ^A_t = atan2(p_9.y, p_9.x)                        # tras el paso 4 del frame t
+θ_t   = θ^A_t                          si fiable_t
+        θ^A del último fiable anterior si no, y lo hay
+        θ^A del primer fiable posterior si no hay ninguno antes
+
+si ningún frame es fiable:
+    secuencia RECHAZADA — PALM_EDGE_ON
+
+φ_t = π/2 - θ_t
 
 para todo i:
     x' = p_i.x * cos(φ) - p_i.y * sin(φ)
@@ -151,7 +310,16 @@ para todo i:
     # p_i.z no se modifica
 ```
 
-Tras este paso `p_0 = (0, 0)` y `p_9 = (0, 1)` exactamente.
+Tras este paso `p_0 = (0, 0)`, y en los frames fiables `p_9` queda sobre el eje
++Y (en `(0, s/m)`; hasta la v2, con `m = s`, en `(0, 1)`).
+
+- **Una secuencia de un solo frame** —los casos por frame de los golden— es fiable
+  si `r ≥ off` (empieza fiable y solo `r < off` lo apaga).
+- **No se mezclan referencias**: el ángulo de un frame de canto no se reemplaza
+  por el de otra construcción (la línea de nudillos), cuyo desfase con `θ^A`
+  depende de la forma de la mano —entre 16° y 154°, ADR 0020—.
+- **La velocidad del §6.1 no pasa por aquí**: una mano de canto se sigue
+  moviendo aunque su secuencia no se pueda clasificar.
 
 ### Paso 6 — Descarte de Z
 
@@ -170,11 +338,13 @@ f = [p_0.x, p_0.y, p_1.x, p_1.y, ..., p_20.x, p_20.y]    ∈ ℝ⁴²
 
 Orden estricto: por índice de landmark ascendente, `x` antes que `y`.
 
-**Sobre los componentes constantes.** Por construcción `p_0 = (0,0)` y `p_9 = (0,1)`
-en todas las muestras. Se conservan deliberadamente: aportan distancia cero en
-cualquier métrica, no afectan al clasificador, y mantener los 21 índices alineados
-con la numeración de MediaPipe elimina una fuente crónica de errores off-by-one al
-depurar y al reimplementar en TypeScript.
+**Sobre los componentes constantes.** Por construcción `p_0 = (0,0)` en todas las
+muestras, y `p_9.x = 0` en los frames fiables del paso 5. Hasta la v2 también
+`p_9 = (0,1)`; desde la v3 `p_9.y = s/m`, que en las estáticas va de 0.80 a 1.00 y
+dice cuánto se ve de frente la palma. Se conservan deliberadamente: las
+constantes aportan distancia cero en cualquier métrica, y mantener los 21 índices
+alineados con la numeración de MediaPipe elimina una fuente crónica de errores
+off-by-one al depurar y al reimplementar en TypeScript.
 
 ---
 
@@ -229,10 +399,18 @@ Se computa a nivel de secuencia, no de frame. Sea `w_t` la muñeca cruda tras el
 ```
 s̄ = mean_t( s_t )
 τ_t = (w_t - w_0) / s̄        ∈ ℝ²
+δ_t = ln( m_t / m_0 )        ∈ ℝ          (v4)
 ```
 
 - Origen en la muñeca del primer frame → invariante a la posición en el encuadre.
 - Escala en unidades de mano → invariante a la distancia a la cámara.
+- **δ (v4, ADR 0034)** es la profundidad relativa: `m_t` es el tamaño de palma
+  del paso 4 (la mayor distancia 2D entre los segmentos de la palma), así que
+  δ > 0 cuando la mano se acerca a la cámara y δ < 0 cuando se aleja. τ vive en
+  el plano de la imagen y no ve ese eje: la X va hacia la cámara y vuelve, y sin
+  δ su trayectoria es casi un punto. Con el tamaño de palma y no con la escala
+  muñeca → nudillo 9, un giro de la palma no se lee como acercamiento (ADR 0020,
+  tabla de δ). `δ_0 = 0` exactamente; `math.log` en punto flotante doble.
 
 ### 3.2 Remuestreo temporal
 
@@ -260,15 +438,26 @@ en ese caso.
 El peso `w_τ` del §3.3 se aplica **después** de interpolar, nunca antes.
 
 La ponderación y el remuestreo se aplican a los canales por separado: primero se
-remuestrea `f_t`, luego `τ_t`, y solo entonces se concatenan.
+remuestrea `f_t`, luego `τ_t`, luego δ_t (como filas de una componente), y solo
+entonces se concatenan.
 
 ### 3.3 Vector por frame para el clasificador dinámico
 
 ```
-g_t = concat( f_t , w_τ · τ_t )        ∈ ℝ⁴⁴
+g_t = concat( f_t , w_τ · τ_t , w_δ · δ_t )        ∈ ℝ⁴⁵        (v4)
 ```
 
-`w_τ = config.features.trajectory_weight`, por defecto `4.0`.
+`w_τ = config.features.trajectory_weight`, por defecto `1.0`.
+`w_δ = config.features.depth_weight`, por defecto `1.0` (v4). `w_δ = 0` apaga
+δ sin cambiar el ancho de `g_t`: es como se mide con y sin δ (ADR 0034). El
+modelo dinámico exporta los dos pesos.
+
+> **Calibrado en la Fase 5** (ADR 0016): el punto de partida era `4.0`; el barrido
+> con leave-one-signer-out dio `1.0`. La fórmula no cambia —por eso
+> `FEATURE_SPEC_VERSION` tampoco—, pero los `dynamic_rows` de los golden vectors
+> se regeneraron con el valor nuevo, que el archivo declara en su bloque
+> `config`. El modelo dinámico exporta el peso con que se entrenó, y quien lo
+> ejecute tiene que construir `g_t` con ese.
 
 Justificación del peso: el canal de forma aporta 42 componentes y el de trayectoria
 solo 2. Sin ponderación, la distancia euclidiana queda dominada por la forma y el
@@ -278,30 +467,88 @@ registrarse.
 
 ### 3.4 Distancia
 
-DTW sobre las secuencias `(24, 44)` con distancia euclidiana local, ventana de
+DTW sobre las secuencias `(24, 45)` con distancia euclidiana local, ventana de
 Sakoe-Chiba de radio `config.dtw.band_radius` (por defecto `6`), y costo normalizado
 por la longitud del camino de alineación.
 
+> **Precisión, no cambio** (Fase 5, `docs/adr/0016-clasificador-dinamico-y-barrido.md`).
+> El párrafo de arriba no fijaba lo bastante para que dos implementaciones den los
+> mismos bits. Lo siguiente es la definición normativa; `FEATURE_SPEC_VERSION` no
+> cambia porque ningún modelo exportado usaba todavía esta sección.
+
+Sean `a` y `b` dos secuencias de `T_ref` filas de `g_t`.
+
+```
+c(i, j) = sqrt( Σ_k (a_i[k] − b_j[k])² )        # k ascendente, raíz al final
+
+celdas admitidas: |i − j| ≤ band_radius
+
+D[0][0] = c(0, 0);   L[0][0] = 1
+D[i][j] = c(i, j) + D[p];   L[i][j] = L[p] + 1
+    donde p es el predecesor de menor D entre, EN ESTE ORDEN,
+    (i−1, j−1), (i−1, j), (i, j−1); solo gana uno posterior si su D es
+    ESTRICTAMENTE menor. Fuera de la banda, D = +∞.
+
+distancia = D[T_ref−1][T_ref−1] / L[T_ref−1][T_ref−1]
+```
+
+- **El desempate es parte del contrato.** Decide qué camino se cuenta y por tanto
+  `L`: con dos predecesores empatados en `D`, elegir otro cambia el divisor. Con
+  este orden el DTW no es exactamente simétrico, y ninguna implementación debe
+  suponer `d(a, b) = d(b, a)`.
+- **La suma de `c` no usa `sum()` de Python**: desde 3.12 compensa con Neumaier y
+  TypeScript no lo hará. Bucle explícito en las dos.
+- Las dos secuencias miden `T_ref`: el §3.2 lo garantiza, y una banda inclinada
+  para longitudes distintas no hace falta en ninguna de las dos implementaciones.
+
+**Decisión.** Una plantilla por (letra, persona): el medoide DTW del grupo, la
+muestra con menor suma de distancias al resto (empates al índice menor, con el
+grupo ordenado por sesión y marca de tiempo). `d_letra` es el mínimo sobre sus
+plantillas; la confianza es `d₂ / (d₁ + d₂)` entre las dos letras más cercanas
+—la misma escala que `static_knn`—, y **UNKNOWN si `d₁ > config.dtw.max_distance`**.
+
 ---
 
-## 4. Suavizado temporal (opcional)
+## 4. Suavizado temporal: filtro One Euro (v4, ADR 0028)
 
-Media móvil exponencial sobre los landmarks crudos, **antes del paso 1**:
+> **Versión.** Sustituye a la media exponencial de α fijo de la v3 (que estaba
+> desactivada, `α = 1`). Es parte de `FEATURE_SPEC_VERSION` 4 junto con el §0.4
+> y δ; los golden lo cubren en `one_euro_cases`, con sus parámetros en cada caso.
+> En el código está apagado por defecto; `config.yaml` lo activa con el
+> **candidato (0.5, 1, 2)** (ADR 0028): ningún punto del barrido cumplió a la vez
+> quitar el temblor y no retrasar los trazos, y este es el que mejora los
+> intentos en vivo. El modelo exportado declara los valores con que se entrenó.
+
+Filtro de Casiez, Roussel y Vogel (2012) sobre **cada coordenada cruda** (x, y, z
+de los 21 landmarks: 63 señales con estado propio), **después** de la
+plausibilidad (§0.4) y del relleno de huecos (§0.3) y **antes del paso 1**. Para
+la muestra `k` de una señal, con `Δ_k = (t_k − t_{k−1}) / 1000` segundos de tiempo
+real (`timestamp_ms`, o `índice · 1000 / fps`; un `Δ ≤ 0` es un error):
 
 ```
-p̃_t = α · p_t + (1 - α) · p̃_{t-1}
+α(f, Δ) = r / (r + 1),   r = 2π · f · Δ
+
+k = 0:  x̂_0 = x_0 ;  d̂_0 = 0
+k ≥ 1:  d_k = (x_k − x̂_{k−1}) / Δ_k
+        d̂_k = α(d_cutoff, Δ_k) · d_k + (1 − α(d_cutoff, Δ_k)) · d̂_{k−1}
+        f_k = min_cutoff + β · |d̂_k| · e / m
+        x̂_k = α(f_k, Δ_k) · x_k + (1 − α(f_k, Δ_k)) · x̂_{k−1}
 ```
 
-con `p̃_0 = p_0`: la serie arranca en el primer frame observado de la secuencia.
-Cualquier otra inicialización —arrancar en cero, por ejemplo— inventaría un
-desplazamiento desde el origen del encuadre que nadie ejecutó, y contaminaría el
-canal de trayectoria del §3.1. El estado se reinicia en cada secuencia: un frame
-inválido interrumpe la secuencia (§0.3) y con ella la media móvil.
-
-`α = config.smoothing.alpha`, por defecto `1.0` (desactivado). Valores menores
-reducen el jitter de MediaPipe a costa de latencia y de emborronar los movimientos
-rápidos, lo que perjudica a las señas dinámicas. Si se activa, debe activarse
-idénticamente en la implementación web.
+- **`e / m`, la única diferencia con el original**: la velocidad que abre el filtro
+  va en palmas por segundo. `e` es el factor del paso 1 para el eje (`a =
+  width/height` para x y z, 1 para y) y `m` el tamaño de palma del paso 4 del
+  frame `k`, calculado sobre el frame **crudo**; si es `< 1e-6`, el del último
+  frame que no lo era, y si no hay ninguno, la velocidad vale 0. Así `β` significa
+  lo mismo cerca o lejos de la cámara y en cualquier resolución.
+- El orden de las operaciones es el de arriba, coordenada por coordenada en el
+  orden `x_0, y_0, z_0, x_1, …`.
+- **Estado**: se reinicia cuando la secuencia se corta —un hueco que no se
+  rellena—. En vivo el filtro llega al trazo con la historia de la mano; en una
+  muestra guardada arranca en su primer frame (`lsm.preprocessing`).
+- Parámetros: `smoothing.min_cutoff`, `smoothing.beta`, `smoothing.d_cutoff`. Los
+  modelos exportados los llevan en `params.preprocessing.one_euro` y la
+  implementación web tiene que usar esos.
 
 ---
 
@@ -403,7 +650,7 @@ entrada por cada secuencia válida máxima con:
 | `scales` | `s_t` del paso 4 por frame, en las unidades corregidas del paso 1. |
 | `velocities` | `v_t` del §6, longitud `T − 1`. Es lo que `segmentation.ts` debe reproducir. |
 | `resampled_trajectory` | `τ` tras el remuestreo del §3.2, sin ponderar. |
-| `dynamic_rows` | `g_t` final: 24 filas de 44 componentes. |
+| `dynamic_rows` | `g_t` final: 24 filas de 45 componentes. |
 | `dynamic_unavailable_reason` | `TOO_FEW_SOURCE_FRAMES` si la secuencia se rechazó para el canal dinámico; en ese caso los dos campos anteriores van en `null`. |
 
 La cobertura incluye **la misma interrupción al inicio, en medio y al final**,
@@ -418,12 +665,49 @@ porque los tres casos se comportan distinto y no basta con probar uno:
 
 ## 6. Velocidad y estabilidad — contrato de segmentación
 
-**`SEGMENTATION_SPEC_VERSION = 2`** (`src/lsm/segmentation.py`).
+**`SEGMENTATION_SPEC_VERSION = 7`** (`src/lsm/segmentation.py`).
+
+> **v7** — `docs/adr/0021-tolerancia-a-huecos-en-el-camino-dinamico.md`. Dentro de
+> DYNAMIC_CANDIDATE, un hueco corto entre dos frames de la misma mano se rellena
+> interpolando los landmarks crudos (§0.3) en vez de cortar el trazo. Mientras un
+> hueco está abierto dentro de un trazo la máquina retiene los frames inválidos,
+> y va hasta `dynamic_max_gap_ms` por detrás. Un trazo con más de
+> `dynamic_max_interpolated_fraction` de frames rellenados se descarta sin
+> clasificar (`DYNAMIC_TOO_MUCH_INTERPOLATED`).
+
+> **v6** — `docs/adr/0019-cierre-del-trazo-y-cascada.md`. La velocidad del §6.1
+> se divide entre el **tamaño de palma** `m` y no entre la escala del paso 4, que
+> se colapsa con la palma de canto (en la X queda en 0.17 del tamaño real). El
+> cierre de DYNAMIC_CANDIDATE mide el reposo con su propia ventana (§6.1.2,
+> `closing_window_ms`), y tras un `DYNAMIC_TOO_LONG` puede nacer otra racha a los
+> `motion_exhausted_ms` (§6.7). La escala del paso 4 y las features no cambian.
+
+> **v5** — `docs/adr/0017-diagnostico-de-tracking.md`. La velocidad con la que
+> **decide la máquina** deja de ser la del último par de cuadros y pasa a medirse
+> contra el cuadro de hace `velocity_window_ms` (§6.1.1). El temblor de MediaPipe
+> es por cuadro: por pares y por segundo crecía con la tasa, y a 28 fps la mano
+> quieta superaba el umbral de reposo. `velocity_threshold_per_s` pasa a 0.55,
+> fijado con la prueba de reposo y no por conversión. `motion_threshold_per_s`
+> (0.75 → 0.60) y `motion_confirm_low_ms` (400 → 667) cambian de forma
+> **provisional**, hasta medirlos en vivo. `v_t` del §6.1 y los `velocities` de
+> los golden vectors no cambian.
+
+> **v4** — `docs/adr/0017-diagnostico-de-tracking.md`. Los dos umbrales de
+> velocidad pasan a unidades de mano **por segundo** (`velocity_threshold_per_s`,
+> `motion_threshold_per_s`) y se convierten a por cuadro con la tasa congelada
+> de la sesión (§6.5): `umbral_cuadro = umbral_por_s / fps`. `v_t` (§6.1) no
+> cambia: sigue midiéndose por par de cuadros, sin tiempo. Los valores v3 se
+> convirtieron con la tasa a la que se midieron, 30 fps: 0.02 → 0.6 y
+> 0.025 → 0.75.
 
 > **v2** — `docs/adr/0013-la-ventana-mezclada.md`. Se añaden §6.4 (qué ventana se
 > clasifica), §6.5 (los umbrales temporales en milisegundos) y §6.6 (emisión
 > progresiva). `FEATURE_SPEC_VERSION` no cambia: el promedio del §2 es el mismo y
 > ningún modelo entrenado se invalida — lo que cambia es **qué frames entran**.
+>
+> **v3** — `docs/adr/0015-el-camino-dinamico-de-la-segmentacion.md`. Se añade la
+> §6.7: el camino dinámico, que resuelve lo que la §6.3 dejó escrito sin
+> resolver. `FEATURE_SPEC_VERSION` tampoco cambia.
 
 Esta sección **no está bajo `FEATURE_SPEC_VERSION`** y se versiona aparte. Las dos
 cosas cambian por motivos distintos: el vector de features cambia cuando cambia lo
@@ -440,13 +724,24 @@ las §1 a §5. Los valores esperados viajan en los `sequence_cases` de
 
 Entrada: dos frames válidos y consecutivos de la misma secuencia. Sea `q_t` el
 conjunto de puntos del frame `t` **tras el paso 2** —relación de aspecto corregida,
-`y` invertida y lateralidad canonizada— y `s_t` la escala del paso 4 de ese frame.
+`y` invertida y lateralidad canonizada— y `m_t` su **tamaño de palma** (v6):
 
 ```
+P     = ( (0,5), (0,9), (0,13), (0,17), (5,17) )     # en este orden
+m_t   = max_{(a,b) ∈ P} ‖ q_{t,a} - q_{t,b} ‖₂        # en 2D
 d_t   = ( Σ_i ‖ q_{t,i} - q_{t-1,i} ‖₂ ) / 21      # i ascendente, en 2D: z se ignora
-s_par = ( s_{t-1} + s_t ) / 2
-v_t   = d_t / s_par
+m_par = ( m_{t-1} + m_t ) / 2
+v_t   = d_t / m_par
 ```
+
+- **Por qué la palma y no la escala del paso 4** (v6, ADR 0019). La escala del
+  paso 4 es un solo segmento, muñeca → nudillo 9, y cuando apunta a la cámara su
+  proyección se encoge: en la X quieta quedó en 0.17 del tamaño de la mano y la
+  velocidad salió 30 veces mayor que en una estática. La palma es
+  aproximadamente plana, y dentro de ella muñeca → nudillo 9 y nudillo 5 →
+  nudillo 17 son casi perpendiculares: al girarla no pueden encogerse las dos a
+  la vez. En las estáticas `s/m` está entre 0.80 y 1.00, así que su velocidad
+  apenas cambia. Como `P` incluye muñeca → nudillo 9, `m_t ≥ s_t`.
 
 - `‖·‖₂` es la norma euclidiana en el plano XY. `z` se ignora por la misma razón
   que en el paso 4: es ruido.
@@ -457,7 +752,66 @@ v_t   = d_t / s_par
   ventana que se **clasifica** es otra pregunta, y la contesta la §6.4.
 - `q_t` **no está trasladado ni escalado**: es el paso 2, no el 5.
 
+### 6.1.1 La velocidad con la que decide la máquina (v5)
+
+La máquina de estados no compara `v_t` del último par, sino la velocidad contra
+un cuadro más antiguo. Sea `B` el buffer de frames válidos (§6.4), `t` su último
+frame y
+
+```
+k   = frames_from_ms(velocity_window_ms, fps)      # §6.5; 3 a 30 fps con 100 ms
+k'  = min(k, |B| - 1)                              # si el buffer no llega tan atrás
+w_t = v(B[t - k'], B[t]) / k'                      # v = la fórmula del §6.1
+```
+
+donde `v(a, b)` es la fórmula del §6.1 aplicada a los frames `a` y `b` en vez de a
+dos consecutivos. `w_t` está en unidades de mano **por cuadro** y se compara con
+los umbrales ya convertidos (`umbral_por_s / fps`, §6.5). Con menos de dos frames
+en el buffer no hay `w_t`.
+
+- **Por qué.** El temblor de los landmarks es aproximadamente constante por
+  cuadro y no se acumula: entre dos cuadros separados por `k` pasos pesa lo mismo
+  que entre dos seguidos, mientras que el movimiento real sí se acumula. Por
+  pares y por segundo el ruido crecía con la tasa; contra una ventana fija en
+  milisegundos pesa lo mismo a cualquier tasa. Medido con la mano quieta a
+  28 fps: p50 0.70 u/s por pares, 0.18 u/s con la ventana (ADR 0017).
+- **El tiempo es el de la tasa congelada**, `k'/fps`, no el reloj de cada cuadro:
+  los frames no llevan marca de tiempo, y es la misma aproximación que convierte
+  a cuadros todos los umbrales en milisegundos. Con el descarte de repetidos
+  (ADR 0017) los cuadros son únicos y su intervalo medio es `1/fps`.
+- **Arrastre.** `w_t` mira `k'` cuadros atrás: tras una parada en seco la mano
+  sigue «moviéndose» hasta `k - 1` cuadros más, y un movimiento que arranca de
+  golpe tarda en superar el umbral. Los umbrales en milisegundos del §6.7 se
+  cuentan sobre esa señal.
+- Un hueco no rompe el buffer (§6.4): `B[t - k']` puede quedar al otro lado de
+  un frame inválido, igual que el par del §6.1.
+- `velocity_window_ms ≤ buffer_ms`, validado: el buffer tiene que guardar el
+  cuadro contra el que se mide.
+
+### 6.1.2 La velocidad con la que se cierra un trazo (v6)
+
+Dentro de DYNAMIC_CANDIDATE, el reposo que cuenta para `motion_confirm_low_ms`
+—el que cierra el trazo— se mide con la misma fórmula del §6.1.1 pero con su
+propia ventana, `k_c = frames_from_ms(closing_window_ms, fps)`:
+
+```
+c_t = v(B[t - min(k_c, |B| - 1)], B[t]) / min(k_c, |B| - 1)
+```
+
+y un frame del candidato cuenta como movimiento si `c_t ≥ motion_threshold`. Todo
+lo demás —arrancar una racha, pasar a candidato, `moving`, `still_run` y STABLE—
+sigue con `w_t` del §6.1.1. Si `closing_window_ms` y `velocity_window_ms` dan los
+mismos cuadros, `c_t = w_t`.
+
+**Por qué una ventana aparte.** Con 100 ms la X quieta no pasa de 618 ms de
+reposo seguido, y el trazo necesita 667: nunca cierra. Con 150 ms, 1501 ms
+(ADR 0019). El precio de una ventana más larga es arrastre: tras una parada en
+seco el cierre sigue viendo movimiento hasta `k_c - 1` cuadros.
+
 ### 6.2 Por qué la escala del par y no otra
+
+(Hasta la v5 el divisor era la escala del paso 4, `s`; desde la v6 es el tamaño de
+palma `m`, §6.1. Lo que sigue vale igual para `m`.)
 
 Las tres opciones —`s_t`, `s_{t-1}` o la `s̄` de la ventana— dan números distintos
 en cuanto la mano se acerca o se aleja de la cámara, así que la paridad depende de
@@ -504,6 +858,11 @@ movimiento coherente, en vez de esperar a que se detenga.
 No se resuelve aquí. Se deja escrito para no descubrirlo en la Fase 5 con el
 dataset ya grabado. Ver `docs/adr/0004-contrato-de-segmentacion.md`.
 
+> **Resuelto en la v3** (§6.7). La conclusión de arriba se sostiene a medias: el
+> enrutamiento no cuelga de `velocity_threshold`, pero tampoco hizo falta una
+> métrica nueva. Se usa la misma `v_t` contra otro umbral, `motion_threshold`, y
+> lo que distingue un trazo de un tránsito es cuánto dura, no qué se mide.
+
 ### 6.4 Qué ventana se clasifica
 
 Sea `stable_run` el número de **pares consecutivos** cuya velocidad quedó por
@@ -542,8 +901,9 @@ Dos consecuencias que una reimplementación tiene que reproducir exactamente:
 ### 6.5 Los umbrales temporales están en milisegundos
 
 `buffer_ms`, `stable_ms`, `emit_cooldown_ms`, `reject_cooldown_ms`,
-`missing_to_idle_ms` y `spelling.space_after_absent_ms` son **duraciones**. Se
-convierten a cuadros con la tasa de la sesión:
+`missing_to_idle_ms`, `motion_min_ms`, `motion_confirm_low_ms`, `motion_max_ms` y
+`spelling.space_after_absent_ms` son **duraciones**. Se convierten a cuadros con
+la tasa de la sesión:
 
 ```
 cuadros(ms, fps) = max( 1, floor( ms · fps / 1000 + 0.5 ) )
@@ -569,8 +929,12 @@ suponiendo 30 fps; la medición de `lsm-demo --medir-fps` en la máquina de
 referencia dio **17.8 fps sostenidos**, de modo que cada umbral duraba 1.7 veces
 lo que su comentario afirmaba: los 24 frames de buffer eran 1348 ms y no 800.
 
-**Excepción anotada:** `velocity_threshold` sigue en unidades de mano **por
-frame** y por tanto sigue dependiendo de la tasa — a menor tasa, dos frames
+**Resuelto en la v4:** los umbrales de velocidad también se expresan por
+segundo y se convierten con la tasa (`umbral / fps`), así que dejaron de
+depender de ella. Lo que sigue es la excepción tal como estaba anotada hasta la
+v3: `velocity_threshold` —y `motion_threshold`, que comparte métrica y
+unidad— seguía en unidades de mano **por
+frame** y por tanto dependía de la tasa — a menor tasa, dos frames
 consecutivos están más separados en el tiempo y la misma mano física da un `v_t`
 mayor. Expresarla por segundo es el arreglo pendiente; no se hizo con lo demás
 porque es un eje del barrido de calibración de la Fase 2 y cambiarle la unidad
@@ -596,6 +960,83 @@ muestras cruzan `high_confidence = 0.82` y saldrían de inmediato.
 El cerrojo de letra repetida se evalúa **antes** de acumular: acumular evidencia
 de una letra que el cerrojo no va a dejar salir gastaría la ventana entera para
 terminar en el mismo rechazo.
+
+### 6.7 El camino dinámico (v3)
+
+Una letra dinámica nunca cumple la condición de STABLE: el movimiento *es* la seña
+(§6.3). Tiene su propio camino por la máquina:
+
+```
+TRACKING ──(racha con ≥ motion_min frames móviles)──> DYNAMIC_CANDIDATE
+DYNAMIC_CANDIDATE ──(low_run ≥ motion_confirm_low)──> DYNAMIC_EMIT
+DYNAMIC_CANDIDATE ──(trazo > motion_max frames)─────> TRACKING   (descarta)
+DYNAMIC_CANDIDATE ──(hueco o escala degenerada)─────> TRACKING   (descarta)
+DYNAMIC_EMIT ──(clasificador dinámico acepta)───────> EMIT
+DYNAMIC_EMIT ──(UNKNOWN o < min_confidence)─────────> TRACKING
+```
+
+**Movimiento** es la `v_t` del §6.1 —la del último par, la misma que decide
+`moving`— contra `motion_threshold`. No hay una segunda métrica. Se exige
+`motion_threshold ≥ velocity_threshold`: ningún frame cuenta a la vez como
+quietud para STABLE y como movimiento para el candidato.
+
+Contadores, evaluados en **todos los estados salvo IDLE**, también durante el
+cooldown de EMIT (un trazo que empieza mientras la letra anterior se enfría sigue
+siendo el mismo trazo):
+
+| contador | qué cuenta | se reinicia |
+|---|---|---|
+| `low_run` | frames consecutivos con `v_t < motion_threshold` | con un frame en movimiento, o un hueco |
+| `still_run` | frames consecutivos con `v_t < velocity_threshold` | con un frame que supera `velocity_threshold`, o un hueco |
+| racha | frames móviles desde que empezó; no consecutivos | ver abajo |
+
+- **Nace una racha** con un frame en movimiento si no hay una en curso. Su trazo
+  empieza en el **frame anterior** a ese primer par en movimiento: es el punto de
+  partida del recorrido, y el origen de τ (§3.1).
+- **Muere una racha que no llegó a candidato** cuando `low_run ≥
+  motion_confirm_low`, o cuando `still_run ≥ stable_frames`. El segundo corte es
+  el que impide que los tránsitos cortos de un deletreo rápido se sumen hasta
+  parecer un trazo largo: si la mano se detuvo lo que el camino estático llama
+  quietud, lo anterior era un tránsito.
+- **Los frames móviles no son consecutivos** a propósito. La cámara entrega
+  cuadros duplicados y en pleno trazo `v_t` alterna alto y casi cero (medido en
+  las grabaciones: ADR 0015). Exigir consecutivos no dispararía nunca.
+- **Entrada**: en TRACKING —tras salir de STABLE si hacía falta—, en un frame en
+  movimiento, con `moving ≥ motion_min_frames`.
+- **Mientras dura DYNAMIC_CANDIDATE, STABLE está suspendido.** `stable_run` se
+  sigue contando para que, si el trazo se rechaza, el camino estático retome en
+  el frame siguiente sin volver a esperar `stable_frames`.
+- **DYNAMIC_EMIT entrega el trazo crudo** desde su frame de partida hasta el
+  **último frame en movimiento**, sin el reposo que lo cerró y sin remuestrear.
+  El remuestreo (§3.2) lo hace el clasificador. Viaja con `WindowOrigin.DYNAMIC`.
+- **Largo máximo**: se compara el número de frames del trazo, contados desde su
+  frame de partida, con `motion_max_frames`, con `>`. Tras descartar por largo no
+  nace otra racha hasta que ocurra lo primero de: `low_run ≥ motion_confirm_low`,
+  un frame inválido, o `motion_exhausted_frames` cuadros desde el rechazo (v6).
+  La tercera vía existe porque la primera es la condición que acaba de fallar: en
+  la X y la Q, que no llegan a reposar, bloqueaba los intentos siguientes
+  (ADR 0019).
+- **Tras emitir una dinámica**, además del `pending_repeat` de siempre, un
+  cerrojo impide que TRACKING promueva a STABLE hasta que un frame supere
+  `velocity_threshold` o se pierda la mano: la pose en que termina una dinámica
+  no es una letra nueva (la J acaba en la mano de la I).
+- **Tras rechazar un trazo por margen** —el clasificador dinámico dio la letra D,
+  con confianza bajo `min_confidence`— la estática
+  `rejected_stroke_final_poses[D]`, su pose final (J → I, K → P, Ñ → N; ADR
+  0022), no se emite hasta que un frame supere `velocity_threshold` o se pierda
+  la mano: esa ventana se rechaza con `FINAL_POSE_OF_REJECTED_STROKE` (ADR
+  0033). Es preferible no escribir nada a escribir I. Cualquier otra letra sale
+  como antes, en el frame siguiente: la de llegada de un tránsito largo tiene
+  que salir. Un trazo UNKNOWN o descartado sin clasificar no pone el cerrojo,
+  y tampoco uno más corto que `final_pose_lock_min_stroke_ms` (convertido a
+  cuadros con la tasa congelada, §6.5; se compara el número de cuadros del trazo
+  con `≥`): colocar la mano en N no es una Ñ.
+  Entra con el bloque de tolerancia en la versión siguiente de segmentación.
+- La emisión dinámica **no es progresiva**: se clasifica una vez, y se emite si
+  la confianza alcanza `min_confidence`.
+
+`motion_threshold` está en unidades de mano **por frame**, con la misma deuda que
+`velocity_threshold` (§6.5). Las tres duraciones van en milisegundos.
 
 ---
 

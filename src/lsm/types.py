@@ -129,6 +129,14 @@ class HandednessConvention(StrEnum):
 #: dependen de esto, solo su etiqueta de lateralidad.
 HANDEDNESS_CONVENTION: Final = HandednessConvention.SIGNER
 
+#: Cómo llega el cuadro al detector. Viaja en el modelo exportado en lugar de la
+#: antigua `handedness_convention`: desde que la mano es la **declarada** (ADR
+#: 0017), qué nombre le pone MediaPipe ya no decide nada, y lo que dos
+#: implementaciones tienen que compartir es que el cuadro llega **sin espejar**
+#: (`feature-spec.md` §0.3). Con un cuadro espejado la mano declarada derecha
+#: se vería como una izquierda y todo el vector saldría reflejado.
+DETECTOR_INPUT: Final = "UNMIRRORED"
+
 
 class LightLevel(StrEnum):
     """Cuánta luz hay (`ARQUITECTURA.md` §4.7).
@@ -189,8 +197,17 @@ class InvalidReason(StrEnum):
     NO_HAND = "NO_HAND"
     #: `detection_score` por debajo del mínimo configurado.
     LOW_DETECTION_SCORE = "LOW_DETECTION_SCORE"
-    #: Paso 4: la norma de p_9 quedó por debajo de MIN_SCALE.
+    #: Paso 4: el tamaño de palma quedó por debajo de MIN_SCALE.
     SCALE_TOO_SMALL = "SCALE_TOO_SMALL"
+    #: Paso 5 (FEATURE_SPEC_VERSION 3): ningún frame de la secuencia tiene la
+    #: palma lo bastante de frente para fijar la rotación. Es de la secuencia,
+    #: no de un frame: el índice que acompaña al rechazo es 0.
+    PALM_EDGE_ON = "PALM_EDGE_ON"
+    #: §0.4 (FEATURE_SPEC_VERSION 4): hubo mano, pero físicamente imposible —un
+    #: hueso que cambió de largo, un salto de la palma—. `detail` dice qué
+    #: comprobación falló (`lsm.plausibility.ImplausibleKind`). Se trata igual
+    #: que un cuadro sin mano: no se corrige, se rellena o interrumpe.
+    IMPLAUSIBLE = "IMPLAUSIBLE"
 
 
 # --------------------------------------------------------------------------- #
@@ -236,9 +253,23 @@ class RawFrame:
     landmarks: tuple[Landmark, ...]
     width: int
     height: int
+    #: La mano **declarada** de la sesión (`FEATURE_SPEC_VERSION` 2). Es la que
+    #: decide el espejo del paso 2 de `feature-spec.md`. La pone quien construye
+    #: el frame: el adaptador del detector con la mano que declaró quien firma.
     handedness: Handedness
+    #: Score de la lateralidad que dijo el detector (no de `handedness`).
     handedness_score: float
     detection_score: float
+    #: Lo que **dijo MediaPipe**, solo para diagnóstico: no entra en ningún paso
+    #: del contrato. Con la palma de lado cambia de opinión a mitad de un trazo
+    #: (ADR 0017), y por eso dejó de decidir el espejo. `None` si no se sabe.
+    detected_handedness: Handedness | None = None
+    #: Milisegundos de un reloj monótono, con origen arbitrario por flujo: solo
+    #: importan las diferencias (ADR 0018). Lo pone `io/hands.py` con el mismo
+    #: valor que recibe MediaPipe. `None` en frames sin tiempo —el dataset
+    #: anterior al esquema 5, los sintéticos—: quien necesita el tiempo usa
+    #: entonces el del índice a la tasa nominal (`lsm.timing.frame_times_ms`).
+    timestamp_ms: float | None = None
 
     def __post_init__(self) -> None:
         if len(self.landmarks) != NUM_LANDMARKS:
@@ -275,6 +306,8 @@ class InvalidFrame:
 
     reason: InvalidReason
     detail: str = ""
+    #: Como en `RawFrame`: la duración de un hueco es tiempo, no cuadros.
+    timestamp_ms: float | None = None
 
 
 #: Lo que produce el detector para un frame de video: mano válida o marcador.
@@ -348,16 +381,27 @@ class TrajectoryChannel:
     Es la razón de ser del §3: el paso 3 destruye a propósito la posición de la
     mano en el encuadre, y sin este canal una J y una I son indistinguibles.
     `points[0]` es siempre `(0.0, 0.0)`: el origen es la muñeca del primer frame.
+
+    `depth` es δ (FEATURE_SPEC_VERSION 4, ADR 0034): `ln(m_t / m_0)`, cuánto se
+    acercó (> 0) o alejó (< 0) la mano de la cámara desde el primer frame. Uno
+    por punto; `depth[0]` es siempre `0.0`.
     """
 
     points: Points2
     mean_scale: float
+    depth: tuple[float, ...]
 
     def __post_init__(self) -> None:
         if not self.points:
             raise ValueError("el canal de trayectoria necesita al menos un punto")
         if self.mean_scale <= 0.0:
             raise ValueError(f"escala media no positiva: {self.mean_scale}")
+        if len(self.depth) != len(self.points):
+            msg = (
+                f"δ tiene {len(self.depth)} valores y la trayectoria "
+                f"{len(self.points)} puntos"
+            )
+            raise ValueError(msg)
 
     def __len__(self) -> int:
         return len(self.points)
@@ -388,6 +432,26 @@ class Prediction:
     @classmethod
     def unknown(cls, confidence: float = 0.0) -> Prediction:
         return cls(label=UNKNOWN_LABEL, confidence=confidence)
+
+
+class WindowOrigin(StrEnum):
+    """De qué camino de la máquina de estados salió una ventana.
+
+    Es lo que decide qué clasificador la atiende (`classifiers/registry.py`), y
+    se decide **una sola vez**, en la segmentación: una ventana que salió de
+    STABLE es una configuración sostenida y va al estático; una que salió de
+    DYNAMIC_EMIT es un trazo y va al dinámico. Re-derivar la ruta midiendo otra
+    vez el movimiento en el registry abriría dos criterios que pueden discrepar
+    en silencio. Ver `docs/adr/0015-el-camino-dinamico-de-la-segmentacion.md`.
+
+    Vive aquí y no en `segmentation.py` para que `classifiers/` no tenga que
+    importar la máquina de estados para saber con qué le llaman.
+    """
+
+    #: El tramo verificado estable del §6.4: forma sostenida.
+    STABLE = "STABLE"
+    #: El trazo acumulado desde que empezó el movimiento sostenido (§6.7).
+    DYNAMIC = "DYNAMIC"
 
 
 class SampleKind(StrEnum):
@@ -451,6 +515,15 @@ class Sample:
     #: no puede entrenar con las dinámicas. Ver
     #: `docs/adr/0010-la-clase-negativa-y-el-modo-de-grabacion.md`.
     kind: SampleKind
+    #: Frames de `sequence` rellenados por interpolación (Bloque 2, ADR 0021).
+    #: Solo puede ser distinto de 0 en una dinámica. No se guarda en disco: se
+    #: deriva al cargar del flujo guardado, que conserva los huecos tal como
+    #: ocurrieron. Sirve para que la Fase 6 pueda excluir muestras muy
+    #: reconstruidas.
+    interpolated_frames: int = 0
+    #: De `interpolated_frames`, los que sustituyen a un cuadro invalidado por
+    #: plausibilidad (§0.4, FEATURE_SPEC_VERSION 4). Se deriva al cargar.
+    implausible_frames: int = 0
 
     def __post_init__(self) -> None:
         if not self.label:

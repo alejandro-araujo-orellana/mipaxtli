@@ -12,14 +12,17 @@ desaparece. Sin cámara y sin clasificador real.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 
 import pytest
 
 from lsm.config import Config
 from lsm.features import ExtractionRejected, extract_sequence_features
+from lsm.gaps import GapPolicy
 from lsm.segmentation import (
     EvidenceAccumulated,
     FrameThresholds,
+    GapResolved,
     HandAcquired,
     HandLost,
     LetterEmitted,
@@ -27,15 +30,25 @@ from lsm.segmentation import (
     SegmentationEvent,
     State,
     StateChanged,
+    WindowDynamic,
     WindowRejected,
     WindowStable,
     frames_from_ms,
     run_segmentation,
 )
 from lsm.synthetic import canonical_hand, to_frame, translated
-from lsm.types import FrameSlot, InvalidFrame, InvalidReason, Prediction, Sequence
+from lsm.types import (
+    FrameSlot,
+    Handedness,
+    InvalidFrame,
+    InvalidReason,
+    Prediction,
+    RawFrame,
+    Sequence,
+    WindowOrigin,
+)
 
-Classify = Callable[[Sequence], Prediction]
+Classify = Callable[[Sequence, WindowOrigin], Prediction]
 
 #: La tasa con la que corren estos tests. Fija y explícita: los umbrales viven en
 #: milisegundos y solo se convierten a cuadros con una tasa, así que sin fijarla
@@ -56,16 +69,41 @@ def _ms(frames: int) -> float:
 #: Umbrales apretados para que las secuencias de prueba quepan en pocos frames.
 CONFIG = Config.model_validate(
     {
+        # Los flujos de estos tests teletransportan la mano entre bloques (la
+        # quieta en x=640 y el viaje desde x=300, o 700 px a través de un hueco
+        # de un cuadro): el filtro de plausibilidad los invalida con razón
+        # (§0.4). Estos tests son de la lógica de estados; el filtro tiene los
+        # suyos en `tests/test_plausibility.py`. Lo mismo el One Euro (§4): su
+        # retraso movería los frames exactos que estos tests fijan; tiene los
+        # suyos en `tests/test_one_euro.py`.
+        "plausibility": {"enabled": False},
+        "smoothing": {"enabled": False},
         "segmentation": {
             "buffer_ms": _ms(6),
             "stable_ms": _ms(2),
             "emit_cooldown_ms": _ms(3),
             "reject_cooldown_ms": _ms(2),
             "missing_to_idle_ms": _ms(2),
+            # Sin sostener huecos fuera del trazo (Paso 4): estos tests son de la
+            # máquina de antes. El relleno ampliado tiene los suyos al final.
+            "tracking_max_gap_ms": 0.0,
+            "stable_max_gap_ms": 0.0,
             "min_confidence": 0.6,
             "high_confidence": 0.9,
-            "velocity_threshold": 0.02,
-        }
+            "velocity_threshold_per_s": 0.02 * FPS,
+            # Un cuadro: la velocidad del §6.1 entre pares consecutivos. Estos
+            # tests son de la lógica de la máquina; la ventana tiene los suyos.
+            "velocity_window_ms": _ms(1),
+            "closing_window_ms": _ms(1),
+            # El camino dinámico, apartado de estos tests: el tránsito más largo
+            # que usan son 12 frames de viaje, y 20 frames móviles no los
+            # alcanza ninguno. Los tests del camino dinámico llevan su propia
+            # configuración (`DYNAMIC_CONFIG`) y ejercitan la interacción a
+            # propósito.
+            "motion_min_ms": _ms(20),
+            "motion_confirm_low_ms": _ms(4),
+            "motion_max_ms": _ms(60),
+        },
     }
 )
 
@@ -83,7 +121,7 @@ FINGERTIPS = (4, 8, 12, 16, 20)
 
 
 def always(prediction: Prediction) -> Classify:
-    def classify(sequence: Sequence) -> Prediction:  # noqa: ARG001 — doble de pruebas
+    def classify(sequence: Sequence, origin: WindowOrigin) -> Prediction:  # noqa: ARG001 — doble de pruebas
         return prediction
 
     return classify
@@ -93,7 +131,7 @@ def responses(*predictions: Prediction) -> Classify:
     """Devuelve las predicciones en orden; la última se repite indefinidamente."""
     pending = list(predictions)
 
-    def classify(sequence: Sequence) -> Prediction:  # noqa: ARG001 — doble de pruebas
+    def classify(sequence: Sequence, origin: WindowOrigin) -> Prediction:  # noqa: ARG001 — doble de pruebas
         return pending.pop(0) if len(pending) > 1 else pending[0]
 
     return classify
@@ -279,7 +317,7 @@ def test_un_rechazo_no_reclasifica_en_cada_frame() -> None:
     reclasifica la misma ventana 30 veces por segundo para volver a rechazarla."""
     calls = 0
 
-    def counting(sequence: Sequence) -> Prediction:  # noqa: ARG001
+    def counting(sequence: Sequence, origin: WindowOrigin) -> Prediction:  # noqa: ARG001
         nonlocal calls
         calls += 1
         return UNSURE_A
@@ -368,6 +406,7 @@ def test_una_ventana_inestable_se_rechaza_antes_de_clasificar() -> None:
     """σ por encima de `quality.max_dispersion`: la ventana no llega al modelo."""
     config = Config.model_validate(
         {
+            "smoothing": {"enabled": False},
             "quality": {"max_dispersion": 1e-4},
             "segmentation": {
                 "buffer_ms": _ms(6),
@@ -379,7 +418,7 @@ def test_una_ventana_inestable_se_rechaza_antes_de_clasificar() -> None:
         }
     )
 
-    def never_called(sequence: Sequence) -> Prediction:  # noqa: ARG001
+    def never_called(sequence: Sequence, origin: WindowOrigin) -> Prediction:  # noqa: ARG001
         pytest.fail("no debe clasificarse una ventana inestable")
 
     events = list(run_segmentation(jittery_frames(8), config, never_called))
@@ -500,7 +539,7 @@ def test_la_ventana_clasificada_solo_contiene_frames_estables() -> None:
     stream = [*moving_frames(10), *still_frames(3)]
 
     for window in ventanas(run(stream)):
-        assert max(velocidades(window)) < CONFIG.segmentation.velocity_threshold
+        assert max(velocidades(window)) < UMBRALES.velocity_threshold
 
 
 def test_la_ventana_es_el_tramo_estable_y_no_el_buffer_entero() -> None:
@@ -533,7 +572,7 @@ def test_la_ventana_sigue_a_stable_run_y_no_a_un_numero_fijo() -> None:
 
     assert emitidas
     assert len(emitidas[0]) == 5
-    assert max(velocidades(emitidas[0])) < CONFIG.segmentation.velocity_threshold
+    assert max(velocidades(emitidas[0])) < UMBRALES.velocity_threshold
 
 
 def test_la_ventana_se_topa_un_frame_por_debajo_del_buffer() -> None:
@@ -729,3 +768,659 @@ def test_la_maquina_usa_la_tasa_que_se_le_pasa() -> None:
 
     assert primera_emision(rapida) == 6  # 200 ms a 30 fps son 6 cuadros
     assert primera_emision(lenta) == 3  # y a 15 fps, 3
+
+
+# --------------------------------------------------------------------------- #
+# El camino dinámico (§6.7, ADR 0015)
+# --------------------------------------------------------------------------- #
+#
+# La mano sintética mide ~100 px de muñeca a nudillo, así que un paso de k px por
+# frame da `v_t ≈ k / 100`: 10 px es trazo franco (0.10), 2.2 px cae entre
+# `velocity_threshold` y `motion_threshold` (0.022) y 0 px es quietud.
+
+#: Umbrales apretados del camino dinámico, a 30 fps. Los del camino estático son
+#: los de `CONFIG`; lo que cambia es que aquí un trazo de 4 frames móviles ya es
+#: candidato y 4 frames de reposo lo cierran.
+DYNAMIC_CONFIG = Config.model_validate(
+    {
+        "plausibility": {"enabled": False},
+        "smoothing": {"enabled": False},
+        "segmentation": {
+            **CONFIG.segmentation.model_dump(),
+            "velocity_threshold_per_s": 0.02 * FPS,
+            # Un cuadro: la velocidad del §6.1 entre pares consecutivos. Estos
+            # tests son de la lógica de la máquina; la ventana tiene los suyos.
+            "velocity_window_ms": _ms(1),
+            "closing_window_ms": _ms(1),
+            "motion_threshold_per_s": 0.025 * FPS,
+            "motion_min_ms": _ms(4),
+            "motion_confirm_low_ms": _ms(4),
+            "motion_max_ms": _ms(30),
+        },
+    }
+)
+DYNAMIC_UMBRALES = FrameThresholds.from_config(DYNAMIC_CONFIG, FPS)
+
+CONFIDENT_J = Prediction(label="J", confidence=0.93)
+
+
+def trazo(
+    *segments: tuple[float, float, int], start: tuple[float, float] = (400.0, 300.0)
+) -> list[RawFrame]:
+    """Un recorrido por tramos `(dx, dy, frames)`, en píxeles por frame.
+
+    El primer frame está en `start`; cada tramo añade `frames` frames movidos
+    `(dx, dy)` desde el anterior. Un tramo `(0, 0, n)` es una pausa: la mano
+    frena en un cambio de dirección.
+    """
+    x, y = start
+    frames = [to_frame(translated(canonical_hand(), x, y), width=1280, height=720)]
+    for dx, dy, count in segments:
+        for _ in range(count):
+            x += dx
+            y += dy
+            frames.append(
+                to_frame(translated(canonical_hand(), x, y), width=1280, height=720)
+            )
+    return frames
+
+
+def quieta_tras(frames: list[RawFrame], count: int) -> list[RawFrame]:
+    """La mano detenida donde terminó el trazo, `count` frames."""
+    return [frames[-1]] * count
+
+
+def muneca_px(frames: list[RawFrame]) -> tuple[float, float]:
+    """Dónde quedó la muñeca, en píxeles, en el último frame de un trazo."""
+    ultimo = frames[-1]
+    return (ultimo.landmarks[0].x * 1280, ultimo.landmarks[0].y * 720)
+
+
+class PorOrigen:
+    """Doble de clasificador que responde según la ruta y anota quién le llamó."""
+
+    def __init__(
+        self,
+        stable: Prediction = CONFIDENT_A,
+        dynamic: Prediction = CONFIDENT_J,
+    ) -> None:
+        self.responses = {WindowOrigin.STABLE: stable, WindowOrigin.DYNAMIC: dynamic}
+        self.calls: list[tuple[WindowOrigin, Sequence]] = []
+
+    def __call__(self, sequence: Sequence, origin: WindowOrigin) -> Prediction:
+        self.calls.append((origin, sequence))
+        return self.responses[origin]
+
+    def origins(self) -> list[WindowOrigin]:
+        return [origin for origin, _ in self.calls]
+
+
+def run_dynamic(
+    stream: Iterable[FrameSlot], classify: Classify, config: Config = DYNAMIC_CONFIG
+) -> list[SegmentationEvent]:
+    return list(run_segmentation(stream, config, classify, fps=FPS))
+
+
+def dynamic_windows(events: list[SegmentationEvent]) -> list[Sequence]:
+    return [e.window for e in events if isinstance(e, WindowDynamic)]
+
+
+def reached(events: list[SegmentationEvent]) -> set[State]:
+    return {current for _, current in transitions(events)}
+
+
+def test_una_dinamica_limpia_se_entrega_entera() -> None:
+    """El trazo completo, del primer frame al último en movimiento, y nada más.
+
+    Ni el reposo que lo cierra —no es parte de la letra— ni un recorte del
+    principio: la trayectoria entera es lo que distingue la letra, y el §3.1 mide
+    τ desde el primer frame.
+    """
+    stroke = trazo((10.0, 0.0, 6), (0.0, 10.0, 6))
+    clasificador = PorOrigen()
+
+    events = run_dynamic([*stroke, *quieta_tras(stroke, 8)], clasificador)
+
+    assert dynamic_windows(events) == [Sequence(frames=tuple(stroke))]
+    assert clasificador.origins() == [WindowOrigin.DYNAMIC]
+    assert emitted(events) == ["J"]
+    emision = next(e for e in events if isinstance(e, LetterEmitted))
+    assert emision.origin is WindowOrigin.DYNAMIC
+    assert (State.TRACKING, State.DYNAMIC_CANDIDATE) in transitions(events)
+    assert (State.DYNAMIC_CANDIDATE, State.DYNAMIC_EMIT) in transitions(events)
+    assert (State.DYNAMIC_EMIT, State.EMIT) in transitions(events)
+
+
+def test_la_pausa_de_un_cambio_de_direccion_no_parte_la_dinamica() -> None:
+    """La Z: tres tramos con dos frenos, cada uno más largo que `stable_frames`.
+
+    Cada freno deja la velocidad en cero tres frames, y `stable_frames` son dos:
+    el camino estático, por su cuenta, declararía STABLE en mitad del trazo y
+    clasificaría el freno como letra. Con el candidato abierto, STABLE está
+    suspendido y los tres tramos llegan juntos al clasificador dinámico.
+    """
+    pausa = DYNAMIC_UMBRALES.stable_frames + 1
+    assert pausa < DYNAMIC_UMBRALES.motion_confirm_low_frames
+    stroke = trazo(
+        (10.0, 0.0, 6),
+        (0.0, 0.0, pausa),
+        (-8.0, 8.0, 6),
+        (0.0, 0.0, pausa),
+        (10.0, 0.0, 6),
+    )
+    clasificador = PorOrigen()
+
+    events = run_dynamic([*stroke, *quieta_tras(stroke, 8)], clasificador)
+
+    assert dynamic_windows(events) == [Sequence(frames=tuple(stroke))]
+    assert WindowOrigin.STABLE not in clasificador.origins()
+    assert not any(isinstance(e, WindowStable) for e in events)
+    assert emitted(events) == ["J"]
+
+
+def test_sin_la_suspension_el_freno_si_se_leeria_como_estatica() -> None:
+    """El contraste del test anterior: el defecto que la suspensión corrige.
+
+    Con el camino dinámico fuera de alcance —un `motion_min` que ningún trazo
+    alcanza—, la misma Z pasa por STABLE en su primer freno. Si este test dejara
+    de cumplirse, el anterior ya no estaría probando nada.
+    """
+    sin_camino = Config.model_validate(
+        {
+            "smoothing": {"enabled": False},
+            "segmentation": {
+                **DYNAMIC_CONFIG.segmentation.model_dump(),
+                "motion_min_ms": _ms(200),
+                "motion_max_ms": _ms(400),
+            },
+        }
+    )
+    pausa = DYNAMIC_UMBRALES.stable_frames + 1
+    stroke = trazo((10.0, 0.0, 6), (0.0, 0.0, pausa), (-8.0, 8.0, 6))
+    clasificador = PorOrigen()
+
+    events = run_dynamic(stroke, clasificador, sin_camino)
+
+    assert WindowOrigin.STABLE in clasificador.origins()
+    assert (State.TRACKING, State.STABLE) in transitions(events)
+
+
+def test_un_transito_que_no_llega_a_motion_min_no_se_vuelve_candidato() -> None:
+    """Movimiento franco pero corto: el viaje de una letra a la siguiente.
+
+    Cada frame supera `motion_threshold` y aun así la racha no alcanza
+    `motion_min`: no hay candidato, el clasificador dinámico no se entera, y la
+    letra de llegada sale por el camino estático como siempre. Nada se emite a
+    medias.
+    """
+    llegada = trazo((10.0, 0.0, DYNAMIC_UMBRALES.motion_min_frames - 1))
+    stream = [*quieta_tras(llegada[:1], 6), *llegada, *quieta_tras(llegada, 6)]
+    clasificador = PorOrigen()
+
+    events = run_dynamic(stream, clasificador)
+
+    assert State.DYNAMIC_CANDIDATE not in reached(events)
+    assert dynamic_windows(events) == []
+    assert WindowOrigin.DYNAMIC not in clasificador.origins()
+    assert emitted(events) == ["A", "A"]
+
+
+def test_un_arrastre_bajo_motion_threshold_no_cuenta_como_trazo() -> None:
+    """La otra forma de casi cruzar: lento pero largo.
+
+    A 2.2 px por frame la mano no está quieta para el camino estático
+    (`v_t` ≈ 0.022 > `velocity_threshold`) pero tampoco se mueve para el dinámico
+    (< `motion_threshold`). Por largo que sea, no hay racha que acumular.
+    """
+    arrastre = trazo((2.2, 0.0, 4 * DYNAMIC_UMBRALES.motion_max_frames))
+    clasificador = PorOrigen()
+
+    events = run_dynamic(arrastre, clasificador)
+
+    assert State.DYNAMIC_CANDIDATE not in reached(events)
+    assert clasificador.calls == []
+
+
+def test_una_estatica_pura_nunca_entra_a_candidato() -> None:
+    """Mano quieta con temblor de los dedos: solo existe el camino estático."""
+    clasificador = PorOrigen()
+
+    events = run_dynamic([*still_frames(10), *jittery_frames(40)], clasificador)
+
+    assert State.DYNAMIC_CANDIDATE not in reached(events)
+    assert set(clasificador.origins()) == {WindowOrigin.STABLE}
+
+
+def test_los_transitos_cortos_de_un_deletreo_rapido_no_se_suman() -> None:
+    """Tres viajes cortos separados por paradas de letra estática.
+
+    Juntos superan `motion_min`, pero cada parada dura lo que el camino estático
+    llama quietud y corta la racha. Sin ese corte, a la tercera letra el
+    deletreo entero parecería un trazo largo.
+
+    El estático duda en cada parada a propósito: si emitiera, el viaje siguiente
+    caería dentro del cooldown de EMIT, donde no se entra a candidato, y el test
+    pasaría sin haber puesto a prueba el corte.
+    """
+    corto = DYNAMIC_UMBRALES.motion_min_frames - 2
+    parada = DYNAMIC_UMBRALES.stable_frames + 1
+    assert parada < DYNAMIC_UMBRALES.motion_confirm_low_frames
+    assert 3 * (corto + 1) >= DYNAMIC_UMBRALES.motion_min_frames
+    stroke = trazo(
+        (10.0, 0.0, corto),
+        (0.0, 0.0, parada),
+        (0.0, 10.0, corto),
+        (0.0, 0.0, parada),
+        (-10.0, 0.0, corto),
+    )
+    clasificador = PorOrigen(stable=UNSURE_A)
+
+    events = run_dynamic([*stroke, *quieta_tras(stroke, 6)], clasificador)
+
+    assert State.DYNAMIC_CANDIDATE not in reached(events)
+    assert WindowOrigin.DYNAMIC not in clasificador.origins()
+
+
+def test_un_transito_largo_rechazado_deja_paso_a_la_estatica() -> None:
+    """Un viaje largo sí se vuelve candidato; el DTW lo rechaza y la letra de
+    llegada sale en el frame siguiente, sin volver a esperar `stable_frames`:
+    el reposo que cerró el candidato ya contaba como quietud."""
+    viaje = trazo((10.0, 0.0, DYNAMIC_UMBRALES.motion_min_frames + 3))
+    clasificador = PorOrigen(dynamic=Prediction.unknown(confidence=0.55))
+
+    events = run_dynamic([*viaje, *quieta_tras(viaje, 10)], clasificador)
+
+    rechazo = next(e for e in events if isinstance(e, WindowRejected))
+    assert rechazo.reason is RejectionReason.LOW_CONFIDENCE
+    assert (State.DYNAMIC_EMIT, State.TRACKING) in transitions(events)
+    assert emitted(events) == ["A"]
+    emision = next(e for e in events if isinstance(e, LetterEmitted))
+    assert emision.frame_index == rechazo.frame_index + 1
+    assert emision.origin is WindowOrigin.STABLE
+
+
+def _cerrojo(**segmentacion: object) -> Config:
+    return Config.model_validate(
+        {
+            "plausibility": {"enabled": False},
+            "smoothing": {"enabled": False},
+            "segmentation": {
+                **DYNAMIC_CONFIG.segmentation.model_dump(),
+                **segmentacion,
+            },
+        }
+    )
+
+
+def test_tras_un_trazo_rechazado_por_margen_la_pose_final_no_se_emite() -> None:
+    """ADR 0033: el DTW dijo J con poco margen y la rechazó. La mano queda en la
+    pose de la I; es preferible no escribir nada a escribir I. Otra letra sí
+    sale, y el siguiente movimiento libera el cerrojo."""
+    viaje = trazo((10.0, 0.0, DYNAMIC_UMBRALES.motion_min_frames + 3))
+    flujo = [*viaje, *quieta_tras(viaje, 10)]
+    j_dudosa = Prediction(label="J", confidence=0.55)
+    i_segura = Prediction(label="I", confidence=0.95)
+    # Sin mínimo de largo: aquí se prueba el cerrojo, no la puerta de duración.
+    config = _cerrojo(final_pose_lock_min_stroke_ms=0.0)
+
+    con_cerrojo = run_dynamic(
+        flujo, PorOrigen(stable=i_segura, dynamic=j_dudosa), config
+    )
+    sin_cerrojo = run_dynamic(
+        flujo,
+        PorOrigen(stable=i_segura, dynamic=j_dudosa),
+        _cerrojo(rejected_stroke_final_poses={}),
+    )
+    otra_letra = run_dynamic(flujo, PorOrigen(dynamic=j_dudosa), config)
+    tras_rebote = run_dynamic(
+        [*flujo, *trazo((10.0, 0.0, 2), start=muneca_px(viaje)), *still_frames(12)],
+        PorOrigen(stable=i_segura, dynamic=j_dudosa),
+        config,
+    )
+
+    assert emitted(con_cerrojo) == []
+    assert RejectionReason.FINAL_POSE_OF_REJECTED_STROKE in [
+        e.reason for e in con_cerrojo if isinstance(e, WindowRejected)
+    ]
+    assert emitted(sin_cerrojo) == ["I"]
+    assert emitted(otra_letra) == ["A"]
+    assert emitted(tras_rebote) == ["I"]
+
+
+def test_un_trazo_rechazado_corto_no_pone_el_cerrojo() -> None:
+    """ADR 0033: colocar la mano en N es un trazo corto que el DTW lee como una
+    Ñ dudosa. Por debajo de `final_pose_lock_min_stroke_ms` no es plausible que
+    fuera la dinámica, y la estática de llegada sale."""
+    viaje = trazo((10.0, 0.0, DYNAMIC_UMBRALES.motion_min_frames + 3))
+    flujo = [*viaje, *quieta_tras(viaje, 10)]
+    clasificador = PorOrigen(
+        stable=Prediction(label="N", confidence=0.95),
+        dynamic=Prediction(label="ENIE", confidence=0.55),
+    )
+
+    largo = run_dynamic(
+        flujo, clasificador, _cerrojo(final_pose_lock_min_stroke_ms=0.0)
+    )
+    corto = run_dynamic(
+        flujo, clasificador, _cerrojo(final_pose_lock_min_stroke_ms=_ms(100))
+    )
+
+    assert emitted(largo) == []
+    assert emitted(corto) == ["N"]
+
+
+def test_la_pose_final_de_una_dinamica_no_se_emite_como_estatica() -> None:
+    """La J termina en la mano de la I. Sostenerla después del trazo no escribe
+    una I: hasta que la mano se mueva, el camino estático no promueve a STABLE.
+    El movimiento siguiente libera el cerrojo, como el rebote de las dobles."""
+    stroke = trazo((10.0, 0.0, 6), (0.0, 10.0, 6))
+    sostenida = quieta_tras(stroke, 40)
+    rebote = trazo((10.0, 0.0, 2), start=muneca_px(stroke))
+    clasificador = PorOrigen()
+
+    events = run_dynamic(
+        [*stroke, *sostenida, *rebote, *quieta_tras(rebote, 8)], clasificador
+    )
+
+    assert emitted(events) == ["J", "A"]
+    primera_estatica = clasificador.origins().index(WindowOrigin.STABLE)
+    assert clasificador.origins()[:primera_estatica] == [WindowOrigin.DYNAMIC]
+
+
+def test_un_candidato_demasiado_largo_se_descarta_sin_clasificar() -> None:
+    """Movimiento que no para: se descarta al pasar `motion_max` sin clasificar.
+
+    Tras el rechazo no nace otro candidato durante `motion_exhausted_ms`
+    (v6, ADR 0019): alguien gesticulando sin parar produce como mucho un rechazo
+    por cada `motion_max + motion_exhausted`, y ninguno llega al clasificador.
+    Hasta la v5 no nacía ninguno más mientras la mano no reposara, y en la X y
+    la Q —que nunca reposan del todo— eso bloqueaba los intentos siguientes.
+    """
+    total = 3 * DYNAMIC_UMBRALES.motion_max_frames
+    agitada = trazo((10.0, 0.0, total))
+    clasificador = PorOrigen()
+
+    events = run_dynamic(agitada, clasificador)
+
+    rechazos = [e for e in events if isinstance(e, WindowRejected)]
+    assert {e.reason for e in rechazos} == {RejectionReason.DYNAMIC_TOO_LONG}
+    ciclo = (
+        DYNAMIC_UMBRALES.motion_max_frames + DYNAMIC_UMBRALES.motion_exhausted_frames
+    )
+    assert 1 <= len(rechazos) <= -(-total // ciclo)
+    assert clasificador.calls == []
+    entradas = [
+        e.frame_index
+        for e in events
+        if isinstance(e, StateChanged) and e.current is State.DYNAMIC_CANDIDATE
+    ]
+    for rechazo, siguiente in zip(rechazos, entradas[1:], strict=False):
+        assert (
+            siguiente - rechazo.frame_index >= DYNAMIC_UMBRALES.motion_exhausted_frames
+        )
+
+
+def test_tras_un_demasiado_largo_la_espera_fija_deja_nacer_otro_trazo() -> None:
+    """La tercera salida de la cascada (v6): sin reposo y sin hueco, a los
+    `motion_exhausted_ms` del rechazo la mano puede volver a empezar un trazo."""
+    agitada = trazo(
+        (10.0, 0.0, DYNAMIC_UMBRALES.motion_max_frames + 2),
+        (
+            0.0,
+            10.0,
+            DYNAMIC_UMBRALES.motion_exhausted_frames
+            + 3 * DYNAMIC_UMBRALES.motion_min_frames,
+        ),
+    )
+
+    events = run_dynamic(agitada, PorOrigen())
+
+    entradas = [
+        e
+        for e in events
+        if isinstance(e, StateChanged) and e.current is State.DYNAMIC_CANDIDATE
+    ]
+    assert len(entradas) == 2
+
+
+def test_un_hueco_largo_descarta_el_trazo_entero() -> None:
+    """Sin coser (§0.3): un hueco más largo que `dynamic_max_gap_ms` en mitad del
+    trazo lo invalida, y lo que viene después empieza de cero. Los cortos se
+    rellenan desde el Bloque 2 (siguientes tests)."""
+    antes = trazo((10.0, 0.0, 8))
+    despues = trazo((0.0, 10.0, 2), start=muneca_px(antes))
+    clasificador = PorOrigen()
+    largo = DYNAMIC_UMBRALES_HUECOS.max_gap_frames + 1
+
+    events = run_dynamic(
+        [*antes, *missing_frames(largo), *despues, *quieta_tras(despues, 8)],
+        clasificador,
+    )
+
+    rechazos = [e.reason for e in events if isinstance(e, WindowRejected)]
+    assert RejectionReason.DYNAMIC_INTERRUPTED in rechazos
+    assert dynamic_windows(events) == []
+    assert WindowOrigin.DYNAMIC not in clasificador.origins()
+
+
+def test_los_umbrales_del_camino_dinamico_se_convierten_a_cuadros() -> None:
+    """Como el resto: milisegundos en `config.yaml`, cuadros con la tasa."""
+    umbrales = FrameThresholds.from_config(Config(), fps=30.0)
+
+    assert umbrales.motion_min_frames == 10
+    assert umbrales.motion_confirm_low_frames == 20  # 667 ms, v5 provisional
+    assert umbrales.motion_max_frames == 120
+
+
+def test_el_cierre_mira_su_propia_ventana_y_el_resto_la_suya() -> None:
+    """v6 (§6.1.2): con `closing_window_ms` más larga que `velocity_window_ms`, el
+    cierre de un trazo que para en seco llega `closing - velocity` cuadros más
+    tarde; sin candidato, nada cambia."""
+    corta = Config.model_validate(
+        {
+            "smoothing": {"enabled": False},
+            "segmentation": {
+                **DYNAMIC_CONFIG.segmentation.model_dump(),
+                "closing_window_ms": _ms(1),
+            },
+        }
+    )
+    larga = Config.model_validate(
+        {
+            "smoothing": {"enabled": False},
+            "segmentation": {
+                **DYNAMIC_CONFIG.segmentation.model_dump(),
+                "velocity_window_ms": _ms(1),
+                "closing_window_ms": _ms(3),
+            },
+        }
+    )
+    frames = trazo((10.0, 0.0, 8))
+    flujo = [*frames, *quieta_tras(frames, 10)]
+
+    def cierre(config: Config) -> int:
+        eventos = list(run_segmentation(iter(flujo), config, PorOrigen(), fps=FPS))
+        (trazo_entregado,) = [e for e in eventos if isinstance(e, WindowDynamic)]
+        return trazo_entregado.frame_index
+
+    assert cierre(larga) - cierre(corta) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Bloque 2: huecos cortos dentro de un trazo
+# --------------------------------------------------------------------------- #
+
+DYNAMIC_UMBRALES_HUECOS = GapPolicy.from_config(DYNAMIC_CONFIG, FPS)
+
+
+def _trazo_con_hueco(hueco: int, largo: int = 12) -> list[FrameSlot]:
+    """Un trazo de `largo` frames en el que se pierden `hueco` a partir del octavo.
+
+    Los perdidos **reemplazan** frames: la mano sigue moviéndose durante el
+    hueco, como en vivo. Si se insertaran, la interpolación entre dos frames
+    contiguos parecería reposo y cerraría el trazo a mitad del hueco.
+    """
+    frames = trazo((10.0, 0.0, largo + hueco))
+    return [
+        *frames[:8],
+        *missing_frames(hueco),
+        *frames[8 + hueco :],
+        *quieta_tras(frames, 8),
+    ]
+
+
+def test_un_hueco_corto_en_el_trazo_se_rellena_y_el_trazo_sale_entero() -> None:
+    clasificador = PorOrigen()
+
+    events = run_dynamic(_trazo_con_hueco(2), clasificador)
+
+    (entregado,) = [e for e in events if isinstance(e, WindowDynamic)]
+    assert entregado.interpolated_frames == 2
+    assert RejectionReason.DYNAMIC_INTERRUPTED not in [
+        e.reason for e in events if isinstance(e, WindowRejected)
+    ]
+    # Los interpolados caen sobre la recta entre los dos extremos.
+    x = [f.landmarks[0].x for f in entregado.window.frames]
+    assert x == sorted(x)
+
+
+def test_el_hueco_mas_largo_que_se_rellena_es_max_gap() -> None:
+    """Con un trazo lo bastante largo para que la fracción interpolada no
+    decida (5 de 23 < 25%) ni el largo máximo: lo que separa los dos casos es el
+    hueco."""
+    justo = DYNAMIC_UMBRALES_HUECOS.max_gap_frames
+
+    rellenado = run_dynamic(_trazo_con_hueco(justo, largo=18), PorOrigen())
+    cortado = run_dynamic(_trazo_con_hueco(justo + 1, largo=18), PorOrigen())
+
+    assert len([e for e in rellenado if isinstance(e, WindowDynamic)]) == 1
+    assert RejectionReason.DYNAMIC_INTERRUPTED in [
+        e.reason for e in cortado if isinstance(e, WindowRejected)
+    ]
+
+
+def test_un_hueco_con_cambio_de_mano_no_se_rellena() -> None:
+    """La mano declarada cambia a través del hueco: no es la misma mano."""
+    frames = trazo((10.0, 0.0, 12))
+    izquierda = [replace(f, handedness=Handedness.LEFT) for f in frames[8:]]
+    flujo = [*frames[:8], *missing_frames(1), *izquierda, *quieta_tras(izquierda, 8)]
+
+    events = run_dynamic(flujo, PorOrigen())
+
+    assert RejectionReason.DYNAMIC_INTERRUPTED in [
+        e.reason for e in events if isinstance(e, WindowRejected)
+    ]
+
+
+def test_un_trazo_demasiado_reconstruido_se_descarta_sin_clasificar() -> None:
+    config = Config.model_validate(
+        {
+            "segmentation": {
+                **DYNAMIC_CONFIG.segmentation.model_dump(),
+                "dynamic_max_interpolated_fraction": 0.05,
+            }
+        }
+    )
+    clasificador = PorOrigen()
+
+    events = list(
+        run_segmentation(iter(_trazo_con_hueco(2)), config, clasificador, fps=FPS)
+    )
+
+    assert RejectionReason.DYNAMIC_TOO_MUCH_INTERPOLATED in [
+        e.reason for e in events if isinstance(e, WindowRejected)
+    ]
+    assert [e for e in events if isinstance(e, WindowDynamic)] == []
+    # Tras el rechazo el camino estático toma la mano quieta, como siempre;
+    # lo que no ocurre es que el trazo llegue al clasificador dinámico.
+    assert [c for c in clasificador.calls if c[0] is WindowOrigin.DYNAMIC] == []
+
+
+def test_fuera_del_candidato_un_hueco_sigue_interrumpiendo() -> None:
+    """El camino estático no cambia (Bloque 2, punto 9): con la mano quieta, un
+    frame perdido vacía el buffer como siempre."""
+    quieta = quieta_tras(trazo((10.0, 0.0, 1)), 20)
+    flujo = [*quieta[:10], *missing_frames(1), *quieta[10:]]
+
+    events = run_dynamic(flujo, PorOrigen())
+
+    assert [e for e in events if isinstance(e, WindowDynamic)] == []
+    estables = [
+        e for e in events if isinstance(e, StateChanged) and e.current is State.STABLE
+    ]
+    # Tras el hueco la ventana estable tiene que volver a llenarse desde cero.
+    assert len(estables) >= 1
+
+
+# --------------------------------------------------------------------------- #
+# Paso 4 (ADR 0029): el hueco se sostiene también en TRACKING y en STABLE
+# --------------------------------------------------------------------------- #
+
+#: La máquina del camino dinámico con el sostén fuera del trazo: dos cuadros en
+#: TRACKING y uno en STABLE.
+SOSTEN_CONFIG = Config.model_validate(
+    {
+        "plausibility": {"enabled": False},
+        "smoothing": {"enabled": False},
+        "segmentation": {
+            **DYNAMIC_CONFIG.segmentation.model_dump(),
+            "tracking_max_gap_ms": _ms(2),
+            "stable_max_gap_ms": _ms(1),
+        },
+    }
+)
+
+
+def _huecos(events: list[SegmentationEvent]) -> list[GapResolved]:
+    return [e for e in events if isinstance(e, GapResolved)]
+
+
+def test_un_parpadeo_en_stable_no_reinicia_la_ventana() -> None:
+    """Un cuadro sin mano con la ventana estable: se sostiene, se rellena y la
+    máquina sigue en STABLE en vez de volver a TRACKING y esperar otra vez."""
+    events = run_dynamic(
+        [*still_frames(6), *missing_frames(1), *still_frames(4)],
+        PorOrigen(stable=UNSURE_A),
+        SOSTEN_CONFIG,
+    )
+
+    assert _huecos(events) == [
+        GapResolved(
+            frame_index=7, state=State.STABLE, frames=1, implausible=0, filled=True
+        )
+    ]
+    assert (State.STABLE, State.TRACKING) not in transitions(events)
+    assert not any(isinstance(e, HandLost) for e in events)
+
+
+def test_un_hueco_mas_largo_que_el_limite_de_stable_se_procesa_como_siempre() -> None:
+    events = run_dynamic(
+        [*still_frames(6), *missing_frames(2), *still_frames(4)],
+        PorOrigen(stable=UNSURE_A),
+        SOSTEN_CONFIG,
+    )
+
+    huecos = _huecos(events)
+    assert [(h.state, h.frames, h.filled) for h in huecos] == [(State.STABLE, 2, False)]
+    assert (State.STABLE, State.IDLE) in transitions(events)
+
+
+def test_perder_la_mano_al_arrancar_el_trazo_ya_no_lo_mata() -> None:
+    """En TRACKING, antes de llegar a candidato: el trazo se sostiene y se
+    entrega entero, con los rellenados contados."""
+    frames = trazo((10.0, 0.0, 12))
+    flujo = [*frames[:3], *missing_frames(2), *frames[5:], *quieta_tras(frames, 8)]
+    clasificador = PorOrigen()
+
+    con_sosten = run_dynamic(flujo, clasificador, SOSTEN_CONFIG)
+    sin_sosten = run_dynamic(flujo, PorOrigen())
+
+    trazos = [e for e in con_sosten if isinstance(e, WindowDynamic)]
+    assert len(trazos) == 1
+    assert trazos[0].interpolated_frames == 2
+    assert [h.state for h in _huecos(con_sosten)] == [State.TRACKING]
+    assert [e for e in sin_sosten if isinstance(e, WindowDynamic)] == [] or all(
+        len(e.window) < len(trazos[0].window)
+        for e in sin_sosten
+        if isinstance(e, WindowDynamic)
+    )
