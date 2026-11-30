@@ -761,7 +761,11 @@ class CaptureConfig(_Section):
     #: clara (luminancia 0.29) sin depender de la automática, que con poca luz
     #: bajó la cámara a 16.6 fps. La lectura de vuelta del driver no sirve para
     #: confirmarlo: dijo -5 en todas las filas.
-    exposure: float | None = Field(default=-5.0, ge=-20.0, le=10000.0)
+    #:
+    #: Automática de nuevo (2026-10-01): con -5 las grabaciones salían grises y
+    #: oscuras y fallaban. Si la cámara vuelve a bajar de fps con poca luz, la
+    #: salida es fijar una exposición medida, no volver a -5 a ciegas.
+    exposure: float | None = Field(default=None, ge=-20.0, le=10000.0)
 
     #: API de captura de OpenCV: `auto`, `MSMF`, `DSHOW` (Windows) o `V4L2`.
     backend: Literal["auto", "MSMF", "DSHOW", "V4L2"] = "auto"

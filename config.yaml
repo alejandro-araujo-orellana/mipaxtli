@@ -456,10 +456,13 @@ capture:
   # automática la webcam de referencia no pasa de ~16.6 fps nuevos (ADR 0017).
   # En Windows suele ser log2 de segundos: -6 ≈ 1/64 s. Se fija tras
   # `lsm-demo medir-camara --exposicion`.
-  # Fijada en -5 el 2026-09-28: con luz de día todas las exposiciones dieron
-  # ~28 fps nuevos y -5 es la más clara (luminancia 0.29). La lectura de vuelta
-  # del driver dijo -5 en todas las filas: no sirve para confirmarlo.
-  exposure: -5.0
+  # Fijada en -5 el 2026-09-28 y devuelta a la automática el 2026-10-01: con -5
+  # las grabaciones salían grises y oscuras y fallaban. En el mismo sondeo del
+  # 2026-09-28 (data/diagnostico/camara-2026-09-28-092824.md) la automática dio
+  # los mismos ~28 fps nuevos que -5 y más luz (luminancia 0.44 contra 0.29). La
+  # lectura de vuelta del driver dijo -5 en todas las filas: no sirve para
+  # confirmar qué exposición se aplicó.
+  exposure: null
 
   # API de captura de OpenCV: auto, MSMF, DSHOW (Windows) o V4L2. En Windows
   # DSHOW suele ser la única que entrega MJPG a 30 fps.
