@@ -424,7 +424,15 @@ partir de cinco señas.
 | bajar la mano | cierra la palabra en curso y abre una nueva |
 | `BACKSPACE` | borra el último símbolo escrito |
 | `ENTER` | cierra la frase entera (se imprime y el buffer se vacía) |
+| `m` | cambia la mano declarada (derecha ↔ izquierda) sin cerrar la sesión; el texto se conserva (ADR 0037) |
 | `q` | sale; lo que quedó sin cerrar con `ENTER` se imprime igual |
+
+`--mano` es la mano con la que **empiezas**. La mano activa se ve arriba a la
+derecha del HUD. Al pulsar `m`, la segmentación arranca de cero con la otra mano,
+así que una seña a medias en ese momento se pierde: cambia de mano entre letras,
+no en medio de una. Si el aviso rojo «¿CAMBIASTE DE MANO?» aparece, pulsa `m`.
+En `lsm-capture grabar` no hay tecla: una sesión de captura sigue siendo de una
+sola mano.
 
 ### Qué esperar en pantalla
 

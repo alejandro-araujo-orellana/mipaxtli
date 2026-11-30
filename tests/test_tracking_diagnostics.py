@@ -47,7 +47,14 @@ from lsm.tracking_diagnostics import (
     render_report,
     report_to_json,
 )
-from lsm.types import FrameSlot, InvalidFrame, InvalidReason, Prediction, RawFrame
+from lsm.types import (
+    FrameSlot,
+    Handedness,
+    InvalidFrame,
+    InvalidReason,
+    Prediction,
+    RawFrame,
+)
 from lsm.types import Sequence as FrameSequence
 
 CONFIG = Config()
@@ -540,6 +547,84 @@ def test_una_sesion_guiada_en_vivo_escribe_su_diagnostico(
     assert datos["summary"]["duplicates"] > 0
     assert datos["metadata"]["camara (backend)"] == "FALSA"
     assert (carpeta / "flujo.json").exists()
+
+
+def test_la_tecla_m_cambia_la_mano_sin_cerrar_la_sesion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0037, de punta a punta: `m` a mitad de sesión y la sesión sigue.
+
+    Los cuadros que siguen a la tecla llegan a la segmentación (y al flujo del
+    diagnóstico) con la otra mano declarada, la etiqueta del detector intacta,
+    y el reporte dice qué manos se usaron y en qué orden.
+    """
+    import types
+
+    import lsm.cli.demo as demo
+    import lsm.io.camera as camera_io
+    import lsm.io.preview as preview
+    from lsm.classifiers.registry import ClassifierRegistry
+
+    calentamiento = CONFIG.telemetry.fps_window_frames
+    sesion_cuadros = 30
+    pulsada = 10
+    slots: list[FrameSlot] = [mano(400.0)] * (calentamiento + sesion_cuadros)
+    descartados = CONFIG.telemetry.warmup_discard_frames
+    teclas = [255] * (descartados + len(slots) - 1)
+    teclas[descartados + calentamiento + pulsada] = ord("m")
+    teclas.append(ord("q"))
+
+    cv2_falso = types.SimpleNamespace(
+        flip=lambda imagen, _eje: imagen,
+        imshow=lambda *_a: None,
+        waitKey=lambda _ms: teclas.pop(0) if teclas else ord("q"),
+        destroyAllWindows=lambda: None,
+    )
+    monkeypatch.setitem(__import__("sys").modules, "cv2", cv2_falso)
+    monkeypatch.setattr(preview, "draw_demo_hud", lambda *_a: None)
+    monkeypatch.setattr(preview, "draw_landmarks", lambda *_a, **_k: None)
+    camara = _CamaraFalsa()
+    monkeypatch.setattr(camera_io.Camera, "from_config", lambda *_a, **_k: camara)
+    monkeypatch.setattr(
+        demo, "time", types.SimpleNamespace(perf_counter=lambda: camara.reloj)
+    )
+    monkeypatch.setattr(demo, "build_detector", lambda _c, **_k: _DetectorFalso(slots))
+
+    diagnostico = _diagnostico_pedido(
+        _args(
+            "--diagnostico-salida",
+            str(tmp_path),
+            "diagnosticar",
+            "--iluminacion",
+            "habitual",
+            "--sin-reposo",
+        ),
+        CONFIG,
+    )
+    assert isinstance(diagnostico, Diagnostico)
+    sesion = demo.Sesion(config=CONFIG)
+
+    codigo = demo._sesion_en_vivo(
+        CONFIG,
+        ClassifierRegistry(),
+        sesion,
+        diagnostico=diagnostico,
+        mano=Handedness.RIGHT,
+    )
+
+    assert codigo == 0
+    assert sesion.mano is Handedness.LEFT
+    (carpeta,) = tmp_path.iterdir()
+    datos = json.loads((carpeta / "diagnostico.json").read_text(encoding="utf-8"))
+    assert datos["metadata"]["mano declarada"] == "RIGHT → LEFT"
+    flujo = json.loads((carpeta / "flujo.json").read_text(encoding="utf-8"))
+    manos = [f["handedness"] for f in flujo["frames"]]
+    # El cuadro en que se pulsa todavía es de la mano anterior.
+    assert manos == ["RIGHT"] * (pulsada + 1) + ["LEFT"] * (
+        sesion_cuadros - pulsada - 1
+    )
+    # La etiqueta del detector no se toca: es lo que vigila el aviso.
+    assert {f["detected_handedness"] for f in flujo["frames"]} <= {None, "RIGHT"}
 
 
 def test_una_repeticion_rehecha_cuenta_como_dos_intentos() -> None:

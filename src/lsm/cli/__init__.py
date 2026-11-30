@@ -29,5 +29,6 @@ MANOS: Final = {"derecha": Handedness.RIGHT, "izquierda": Handedness.LEFT}
 AYUDA_MANO: Final = (
     "mano con la que firmas en esta sesión. Es la que canoniza el paso 2 del "
     "contrato (ADR 0017); la etiqueta de MediaPipe solo se guarda para "
-    "diagnóstico. Para cambiar de mano, abre otra sesión."
+    "diagnóstico. En la captura, para cambiar de mano abre otra sesión; en la "
+    "demo, pulsa m (ADR 0037)."
 )

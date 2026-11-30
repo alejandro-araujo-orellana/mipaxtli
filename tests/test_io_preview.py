@@ -9,9 +9,9 @@ ven exactamente igual en pantalla, y depurar la demo se vuelve adivinar.
 
 from __future__ import annotations
 
-from lsm.io.preview import DemoHudState
+from lsm.io.preview import AVISO_MANO_DEMO, DemoHudState, render_mano_demo
 from lsm.segmentation import State
-from lsm.types import Prediction
+from lsm.types import Handedness, Prediction
 
 
 def test_el_hud_de_la_demo_dice_confianza_y_estado() -> None:
@@ -105,3 +105,14 @@ def test_el_hud_de_la_demo_lleva_el_minimo_contra_el_que_avisar() -> None:
     )
 
     assert state.fps_minimo == 12.0
+
+
+def test_el_hud_de_la_demo_dice_con_que_mano_se_firma_y_como_cambiarla() -> None:
+    """Desde el ADR 0037 la mano cambia a mitad de sesión: tiene que verse cuál es."""
+    assert render_mano_demo(Handedness.LEFT) == "mano: izquierda  [m] cambia"
+    assert render_mano_demo(Handedness.RIGHT) == "mano: derecha  [m] cambia"
+
+
+def test_el_aviso_de_la_demo_dice_que_tecla_pulsar() -> None:
+    """En la demo no hay que reiniciar: el aviso apunta a la tecla."""
+    assert "[m]" in AVISO_MANO_DEMO

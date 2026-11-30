@@ -33,7 +33,7 @@ import argparse
 import importlib.metadata
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -42,7 +42,7 @@ from lsm.classifiers.base import IncompatibleModelError, check_preprocessing
 from lsm.classifiers.registry import ClassifierRegistry
 from lsm.cli import AYUDA_MANO, MANOS, MENSAJE_SIN_EXTRAS
 from lsm.config import Config, load_config
-from lsm.hand_check import HandMismatchWatcher
+from lsm.hand_check import HandMismatchWatcher, declare_hand
 from lsm.io.camera import Camera, CameraError
 from lsm.io.corpus import git_commit
 from lsm.io.dataset import iter_sample_paths, now, read_sample
@@ -51,6 +51,7 @@ from lsm.io.preview import DemoHudState
 from lsm.one_euro import OneEuroFilter, OneEuroParams
 from lsm.preprocessing import preprocessing_record
 from lsm.segmentation import (
+    Classify,
     EvidenceAccumulated,
     FrameThresholds,
     GapResolved,
@@ -144,6 +145,9 @@ _BORRAR = frozenset({8, 127})
 _CERRAR_FRASE = frozenset({13, 10})
 #: ESPACIO: en la sesión guiada de diagnóstico, «repetición hecha».
 _SIGUIENTE = 32
+#: `m`: cambiar la mano declarada sin cerrar la sesión (ADR 0037).
+_CAMBIAR_MANO = frozenset({ord("m"), ord("M")})
+_NOMBRE_MANO = {mano: nombre for nombre, mano in MANOS.items()}
 
 
 @dataclass
@@ -164,6 +168,8 @@ class Sesion:
     instruccion: str = ""
     #: MediaPipe contradice a la mano declarada de forma sostenida.
     aviso_mano: bool = False
+    #: La mano declarada del tramo en curso (ADR 0037). `None` sin cámara.
+    mano: Handedness | None = None
 
     #: Media móvil de la tasa de cuadros, para el HUD. Se queda vacía en
     #: `--desde-dataset`: ahí no hay bucle en vivo y medirlo no significaría nada.
@@ -214,6 +220,7 @@ class Sesion:
             fps_minimo=self.config.telemetry.min_fps,
             instruccion=self.instruccion,
             aviso_mano=self.aviso_mano,
+            mano=self.mano,
         )
 
 
@@ -384,6 +391,59 @@ def _version(paquete: str) -> str:
         return importlib.metadata.version(paquete)
     except importlib.metadata.PackageNotFoundError:
         return "no instalado"
+
+
+def otra_mano(mano: Handedness) -> Handedness:
+    """La mano a la que se cambia con la tecla `m` (ADR 0037)."""
+    return Handedness.LEFT if mano is Handedness.RIGHT else Handedness.RIGHT
+
+
+def segmentar_por_tramos(
+    tramos: Iterable[Iterable[FrameSlot]],
+    config: Config,
+    classify: Classify,
+    *,
+    fps: float | None = None,
+) -> Iterator[SegmentationEvent]:
+    """Segmenta cada tramo de una sola mano como si fuera una sesión nueva.
+
+    Un tramo es lo que se firma con una mano declarada; la tecla `m` cierra uno
+    y abre el siguiente con la otra (ADR 0037). Cada tramo pasa por su propio
+    `run_segmentation`, así que el buffer, los cerrojos, el trazo en curso, el
+    One Euro y la referencia de la plausibilidad empiezan desde cero: ningún
+    cuadro canonizado con una mano se mezcla con los de la otra. Por eso el
+    núcleo no cambia: el corte es el mismo que el de abrir otra sesión.
+
+    Los índices de los eventos se corren para que sigan contando cuadros de la
+    sesión entera, que es como los lee el diagnóstico. Cada tramo se pide
+    **después** de agotar el anterior: en vivo, el siguiente no existe hasta
+    que alguien pulsa la tecla.
+    """
+    desplazamiento = 0
+    for tramo in tramos:
+        contados = 0
+
+        def contar(flujo: Iterable[FrameSlot]) -> Iterator[FrameSlot]:
+            nonlocal contados
+            for slot in flujo:
+                contados += 1
+                yield slot
+
+        for evento in run_segmentation(contar(tramo), config, classify, fps=fps):
+            yield _corrido(evento, desplazamiento)
+        desplazamiento += contados
+
+
+def _corrido(evento: SegmentationEvent, desplazamiento: int) -> SegmentationEvent:
+    if desplazamiento == 0:
+        return evento
+    if isinstance(evento, WindowDynamic):
+        return replace(
+            evento,
+            frame_index=evento.frame_index + desplazamiento,
+            start_frame_index=evento.start_frame_index + desplazamiento,
+        )
+    return replace(evento, frame_index=evento.frame_index + desplazamiento)
 
 
 def aplicar_evento(sesion: Sesion, evento: SegmentationEvent) -> None:
@@ -1251,11 +1311,19 @@ def _sesion_en_vivo(
             else None
         )
 
+        # Cronómetro y arranque son de la sesión, no del tramo: cambiar de mano
+        # no reinicia la medición de `--medir-fps` ni pierde el último cuadro.
+        crono = Cronometro(reloj=time.perf_counter)
+        arranque = time.perf_counter()
+        #: La tecla `m` pide cerrar el tramo y seguir con la otra mano (ADR 0037).
+        cambio_pedido = False
+        manos = [mano]
+
         def flujo(camera: Camera, detector: HandDetector) -> Iterator[FrameSlot]:
-            # El `return` de la tecla de salida agota el generador, y agotarlo
-            # termina `run_segmentation`: no hace falta ninguna bandera compartida.
-            crono = Cronometro(reloj=time.perf_counter)
-            arranque = time.perf_counter()
+            # El `return` agota el tramo y agotarlo termina su `run_segmentation`.
+            # Si fue la tecla `m`, `tramos()` abre el siguiente con la otra mano;
+            # si fue la de salida o el fin de `--medir-fps`, la sesión acaba.
+            nonlocal cambio_pedido
             while True:
                 if crono.abierto:
                     # La etapa del cuadro ANTERIOR: lo que `run_segmentation`
@@ -1264,12 +1332,16 @@ def _sesion_en_vivo(
                     crono.marcar(Stage.SEGMENTACION)
                     if not _cerrar_cuadro(crono, sesion, medida, arranque):
                         return
+                if cambio_pedido:
+                    return
 
                 crono.iniciar()
                 frame = camera.read()
                 recibido_ms = time.perf_counter() * 1000.0
                 crono.marcar(Stage.CAMARA)
-                slot = detector.detect(frame.rgb)
+                # El detector se abrió con la mano inicial; la del tramo se
+                # aplica aquí, sin reabrir MediaPipe ni perder su tracking.
+                slot = declare_hand(detector.detect(frame.rgb), mano)
                 crono.marcar(Stage.DETECCION)
                 sesion.aviso_mano = vigia.observe(slot)
 
@@ -1324,6 +1396,10 @@ def _sesion_en_vivo(
                 tecla = cv2.waitKey(1) & 0xFF
                 if tecla in _SALIR:
                     return
+                if tecla in _CAMBIAR_MANO:
+                    # Este cuadro todavía es de la mano anterior y se cede como
+                    # tal; el tramo se cierra al pedir el siguiente.
+                    cambio_pedido = True
                 guiada = diagnostico.guiada if diagnostico is not None else None
                 if guiada is not None and tecla == _SIGUIENTE:
                     guiada.press_next(recibido_ms)
@@ -1354,20 +1430,36 @@ def _sesion_en_vivo(
             build_detector(config, declared_hand=mano) as detector,
         ):
             try:
-                sesion.fps = calentar(camera, detector, sesion, config, ventana)
-                vigia = HandMismatchWatcher(
-                    config=config, declared=mano, fps=sesion.fps
-                )
+                fps = sesion.fps = calentar(camera, detector, sesion, config, ventana)
+                vigia = HandMismatchWatcher(config=config, declared=mano, fps=fps)
                 sesion.mensaje = ""
+                sesion.mano = mano
                 umbrales = FrameThresholds.from_config(config, sesion.fps)
                 print(_resumen_de_tasa(config, umbrales))
 
-                for evento in run_segmentation(
-                    flujo(camera, detector),
-                    config,
-                    registro,
-                    fps=sesion.fps,
-                ):
+                def tramos() -> Iterator[Iterator[FrameSlot]]:
+                    """Un tramo por mano. El siguiente solo existe tras pulsar `m`."""
+                    nonlocal cambio_pedido, mano, vigia
+                    while True:
+                        yield flujo(camera, detector)
+                        if not cambio_pedido:
+                            return
+                        cambio_pedido = False
+                        mano = otra_mano(mano)
+                        manos.append(mano)
+                        vigia = HandMismatchWatcher(
+                            config=config, declared=mano, fps=fps
+                        )
+                        if comparador is not None:
+                            comparador.reset()
+                        # La máquina del tramo nuevo arranca en IDLE sin emitir
+                        # un `StateChanged`: el HUD no lo vería de otro modo.
+                        sesion.estado_maquina = State.IDLE
+                        sesion.aviso_mano = False
+                        sesion.mano = mano
+                        sesion.mensaje = f"ahora firmas con la {_NOMBRE_MANO[mano]}"
+
+                for evento in segmentar_por_tramos(tramos(), config, registro, fps=fps):
                     aplicar_evento(sesion, evento)
                     if diagnostico is not None:
                         anotar_evento(diagnostico, evento)
@@ -1382,7 +1474,8 @@ def _sesion_en_vivo(
                             "fps medidos al arrancar": (
                                 f"{sesion.fps:.1f}" if sesion.fps else "—"
                             ),
-                            "mano declarada": mano.value,
+                            # Una por tramo, en orden, si se cambió con `m`.
+                            "mano declarada": " → ".join(m.value for m in manos),
                         },
                     )
                     print(f"diagnóstico escrito en {carpeta}")

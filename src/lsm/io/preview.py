@@ -107,6 +107,9 @@ class DemoHudState:
     instruccion: str = ""
     #: Ver `HudState.aviso_mano`.
     aviso_mano: bool = False
+    #: La mano declarada ahora. Cambia con la tecla `m` (ADR 0037). `None` en
+    #: `--desde-dataset`, donde no hay sesión en vivo.
+    mano: Handedness | None = None
 
 
 def draw_landmarks(
@@ -417,16 +420,35 @@ def draw_demo_hud(image: Any, state: DemoHudState) -> None:
         1,
         cv2.LINE_AA,
     )
+    if state.mano is not None:
+        cv2.putText(
+            image,
+            render_mano_demo(state.mano),
+            (width - 250, 58),
+            _FUENTE,
+            0.5,
+            _BLANCO,
+            1,
+            cv2.LINE_AA,
+        )
     if state.aviso_mano:
-        draw_hand_warning(image)
+        draw_hand_warning(image, AVISO_MANO_DEMO)
+
+
+def render_mano_demo(mano: Handedness) -> str:
+    """La línea del HUD de la demo: la mano declarada y la tecla que la cambia."""
+    nombre = "derecha" if mano is Handedness.RIGHT else "izquierda"
+    return f"mano: {nombre}  [m] cambia"
 
 
 #: Lo que se pregunta cuando MediaPipe contradice de forma sostenida a la mano
 #: declarada. Es una pregunta y no una corrección: la mano la declara la persona.
 AVISO_MANO = "CAMBIASTE DE MANO? la sesion se declaro con la otra: reinicia con --mano"
+#: En la demo no hace falta reiniciar: la tecla `m` cambia la mano (ADR 0037).
+AVISO_MANO_DEMO = "CAMBIASTE DE MANO? la sesion esta declarada con la otra: pulsa [m]"
 
 
-def draw_hand_warning(image: Any) -> None:
+def draw_hand_warning(image: Any, texto: str = AVISO_MANO) -> None:
     """Banda roja, a media altura: tiene que verse aunque se esté mirando la mano."""
     import cv2
 
@@ -434,7 +456,7 @@ def draw_hand_warning(image: Any) -> None:
     y = height // 2 - 24
     cv2.rectangle(image, (0, y), (width, y + 48), (30, 30, 180), -1)
     cv2.putText(
-        image, AVISO_MANO, (18, y + 32), _FUENTE, 0.6, (255, 255, 255), 2, cv2.LINE_AA
+        image, texto, (18, y + 32), _FUENTE, 0.6, (255, 255, 255), 2, cv2.LINE_AA
     )
 
 

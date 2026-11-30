@@ -3,7 +3,9 @@
 - **Estado:** decisión 1 **aceptada e implementada** el 2026-09-26 (opción B, mano
   declarada); decisión 2 pendiente del Bloque 1. Velocidad contra una ventana
   (SEGMENTATION_SPEC_VERSION 5) **implementada el 2026-09-28**, con
-  `motion_threshold_per_s` y `motion_confirm_low_ms` **PROVISIONALES**
+  `motion_threshold_per_s` y `motion_confirm_low_ms` **PROVISIONALES**. En la
+  demo, «para cambiar de mano se abre otra sesión» lo **enmienda el ADR 0037**
+  (tecla `m`); en la captura sigue vigente.
 - **Fecha:** 2026-09-26
 - **Fase:** 5.1, Bloque 0
 - **Datos:** `data/diagnostico/2026-09-26-005123-habitual/` y

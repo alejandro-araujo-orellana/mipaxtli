@@ -19,7 +19,7 @@ import pytest
 from lsm.cli.demo import main as demo_main
 from lsm.config import Config
 from lsm.features import SequenceFeatures, extract_sequence_features
-from lsm.hand_check import HandMismatchWatcher
+from lsm.hand_check import HandMismatchWatcher, declare_hand
 from lsm.io.dataset import (
     HandSource,
     SampleMetadata,
@@ -255,3 +255,24 @@ def test_la_demo_en_vivo_sin_mano_se_niega(
 
     assert codigo == 2
     assert "--mano" in capsys.readouterr().out
+
+
+def test_declarar_pone_la_mano_y_conserva_la_etiqueta_del_detector() -> None:
+    """Cambiar de mano en la demo (ADR 0037) es volver a declararla, no detectarla."""
+    frame = replace(
+        to_frame(canonical_hand(), width=1280, height=720),
+        detected_handedness=Handedness.RIGHT,
+    )
+
+    declarado = declare_hand(frame, Handedness.LEFT)
+
+    assert isinstance(declarado, RawFrame)
+    assert declarado.handedness is Handedness.LEFT
+    assert declarado.detected_handedness is Handedness.RIGHT
+    assert declarado.landmarks == frame.landmarks
+
+
+def test_declarar_deja_pasar_un_cuadro_sin_mano() -> None:
+    vacio = InvalidFrame(reason=InvalidReason.NO_HAND, detail="")
+
+    assert declare_hand(vacio, Handedness.LEFT) is vacio

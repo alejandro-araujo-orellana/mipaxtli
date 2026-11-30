@@ -32,6 +32,7 @@ letra.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -45,10 +46,13 @@ from lsm.cli.demo import (
     _medida_pedida,
     aplicar_evento,
     main,
+    otra_mano,
+    segmentar_por_tramos,
 )
 from lsm.config import Config
 from lsm.segmentation import (
     FrameThresholds,
+    HandAcquired,
     LetterEmitted,
     RejectionReason,
     SegmentationEvent,
@@ -58,8 +62,14 @@ from lsm.segmentation import (
     run_segmentation,
 )
 from lsm.spelling import HandAbsent, HandPresent, SpellingState, render_text
-from lsm.synthetic import class_hand, synthetic_samples, to_frame, translated
-from lsm.types import FrameSlot, InvalidFrame, InvalidReason
+from lsm.synthetic import (
+    class_hand,
+    mirrored_x,
+    synthetic_samples,
+    to_frame,
+    translated,
+)
+from lsm.types import FrameSlot, Handedness, InvalidFrame, InvalidReason
 from lsm.vocabulary import Label
 
 RAIZ_REPO = Path(__file__).resolve().parents[1]
@@ -530,3 +540,107 @@ def test_una_ruta_sin_muestras_lo_dice_en_vez_de_callarse(
     assert codigo == 1
     assert "no hay muestras" in salida
     assert "<firmante>/<sesion>/<letra>" in salida
+
+
+# --------------------------------------------------------------------------- #
+# Cambio de mano en plena sesión (ADR 0037)
+# --------------------------------------------------------------------------- #
+
+
+def quieto_izquierda(label: Label, count: int = QUIETO) -> list[FrameSlot]:
+    """`quieto`, firmado con la mano izquierda: la geometría espejada, declarada LEFT.
+
+    Es lo que el detector entregaría con la mano izquierda delante de la cámara y
+    la sesión declarada izquierda. El paso 2 la devuelve a la derecha canónica,
+    así que el clasificador ve la misma letra.
+    """
+    frame = to_frame(
+        mirrored_x(translated(class_hand(_ORDINAL[label]), 640.0, 400.0)),
+        width=1280,
+        height=720,
+        handedness=Handedness.LEFT,
+    )
+    return [frame for _ in range(count)]
+
+
+def test_un_solo_tramo_es_la_segmentacion_de_siempre() -> None:
+    """Sin cambiar de mano, la demo segmenta exactamente igual que antes."""
+    flujo = frames(PALABRA)
+
+    assert list(segmentar_por_tramos([iter(flujo)], CONFIG, REGISTRO)) == eventos(flujo)
+
+
+def test_cada_tramo_arranca_con_la_maquina_desde_cero() -> None:
+    """El segundo tramo se segmenta como una sesión nueva: nada de la mano anterior.
+
+    Sus eventos son los de segmentarlo solo —primero `HandAcquired`, desde
+    IDLE—, con los índices corridos para que sigan contando cuadros de la
+    sesión: el diagnóstico los usa para encontrar el registro de cada cuadro.
+    """
+    primero = frames((Label.C, Label.A))
+    segundo = quieto_izquierda(Label.S)
+
+    obtenidos = list(
+        segmentar_por_tramos([iter(primero), iter(segundo)], CONFIG, REGISTRO)
+    )
+
+    solo_segundo = eventos(segundo)
+    assert isinstance(solo_segundo[0], HandAcquired)
+    assert obtenidos[len(eventos(primero)) :] == [
+        replace(e, frame_index=e.frame_index + len(primero)) for e in solo_segundo
+    ]
+
+
+def test_los_indices_de_un_trazo_del_segundo_tramo_tambien_se_corren() -> None:
+    """`WindowDynamic` lleva dos índices, y los dos son de la sesión."""
+    primero = quieto(Label.C)
+    segundo = frames((Label.A, Label.S))
+
+    trazos = [
+        e
+        for e in segmentar_por_tramos([iter(primero), iter(segundo)], CONFIG, REGISTRO)
+        if isinstance(e, WindowDynamic)
+    ]
+
+    assert trazos
+    assert all(t.start_frame_index >= len(primero) for t in trazos)
+
+
+def test_se_deletrea_con_la_derecha_y_se_sigue_con_la_izquierda() -> None:
+    sesion = Sesion(config=CONFIG)
+    tramos = [iter(frames((Label.C, Label.A))), iter(quieto_izquierda(Label.S))]
+
+    for evento in segmentar_por_tramos(tramos, CONFIG, REGISTRO):
+        aplicar_evento(sesion, evento)
+
+    assert render_text(sesion.state) == "cas"
+
+
+def test_un_tramo_se_pide_solo_cuando_el_anterior_se_agoto() -> None:
+    """En vivo el tramo siguiente no existe hasta que se pulsa la tecla.
+
+    La demo cambia la mano declarada entre un tramo y otro, así que pedir el
+    siguiente antes de agotar el actual le aplicaría la mano nueva a cuadros
+    que la segmentación todavía no ha visto.
+    """
+    pedidos: list[int] = []
+    primero = quieto(Label.C)
+
+    def tramos() -> Iterator[Iterator[FrameSlot]]:
+        pedidos.append(1)
+        yield iter(primero)
+        pedidos.append(2)
+        yield iter(quieto(Label.A))
+
+    generador = segmentar_por_tramos(tramos(), CONFIG, REGISTRO)
+    for evento in generador:
+        if pedidos == [1, 2]:
+            break
+        assert evento.frame_index < len(primero)
+
+    assert pedidos == [1, 2]
+
+
+def test_otra_mano() -> None:
+    assert otra_mano(Handedness.RIGHT) is Handedness.LEFT
+    assert otra_mano(Handedness.LEFT) is Handedness.RIGHT

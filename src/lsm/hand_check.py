@@ -20,11 +20,24 @@ argumento para convertir `hands.mismatch_ms` a cuadros.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from lsm.config import Config
 from lsm.segmentation import frames_from_ms, window_velocity
 from lsm.types import FrameSlot, Handedness, RawFrame
+
+
+def declare_hand(slot: FrameSlot, hand: Handedness) -> FrameSlot:
+    """El cuadro con `hand` como mano declarada: la que canoniza el paso 2.
+
+    Es lo mismo que hace el adaptador del detector con la mano de la sesión,
+    aplicado fuera de él: la demo lo usa al cambiar de mano a mitad de sesión
+    (ADR 0037) sin reabrir MediaPipe. La etiqueta del detector se conserva en
+    `detected_handedness`; un cuadro sin mano pasa tal cual.
+    """
+    if not isinstance(slot, RawFrame) or slot.handedness is hand:
+        return slot
+    return replace(slot, handedness=hand)
 
 
 def input_looks_unmirrored(frame: RawFrame, raised: Handedness) -> bool:
